@@ -1,17 +1,50 @@
 'use strict'
 
-// git-command.js —— 用户手动触发的提交 / 推送命令 (/git)
+// git-command.js —— 用户手动触发的提交 / 推送 / 首次推送命令 (/git)
 //
 // 为什么是斜杠命令而不是模型工具：提交与推送是对用户仓库的写操作，「什么时候提交、
-// 什么时候推送」属于用户的判断。作为工具时，模型可以自行决定把当前工作区提交并推到
-// 远端；作为命令后，只有用户在输入框里敲 /git 才会发生，模型既看不到也调不到它。
+// 什么时候推送、推到哪个仓库」属于用户的判断。作为工具时，模型可以自行决定把当前
+// 工作区提交并推到远端；作为命令后，只有用户在输入框里敲 /git 才会发生，模型既看不到
+// 也调不到它。
 //
-// 参数只有一个词，三选一：
-//   c    提交   git add -A → git commit -m <常量>
-//   p    推送   git push -u origin HEAD
-//   c&p  提交后再推送
+// 参数只有一个词，四选一：
+//   c        提交       git add -A → git commit -m <常量>
+//   p        推送       git push -u origin HEAD
+//   c&p      提交后推送
+//   <仓库>   初始化并首次推送（见下）
 // 命令、参数与提交信息都是本文件的常量，用户输入只在这几条写死的序列里挑一条，
 // 既改不了命令，也拼不进任何东西。
+//
+// <仓库> 的形式（前缀可省，取 /git 之后的全部非空白内容）：
+//   https://github.com/cehnhaiyang/play
+//   http://github.com/cehnhaiyang/play
+//   github.com/cehnhaiyang/play
+//   cehnhaiyang/play                        ← 省略 https://github.com/
+//   git@github.com:cehnhaiyang/play.git     ← 粘贴 SSH 地址也认
+// 参数既不是 c / p / c&p，就走这条分支；解析不出 owner/repo 时给用法，绝不猜。
+// 解析后重新拼成规范的 `https://<host>/<owner>/<repo>.git`（SSH 形式拼回 SSH），
+// 因此输入的斜杠数量、`.git` 后缀、多余空格都不影响结果。
+//
+// 为什么首次推送是 init → add → commit → remote → push 这一串：
+//   · 目标仓库是「已存在的空仓库」，本地目录往往还不是 git 仓库 → 先 init；
+//   · 空仓库没有可推的东西 → 必须先有提交；工作区本来就没有改动时 commit 会报
+//     「nothing to commit」，这不是失败，跳过它继续推已有提交；
+//   · 远端名固定 origin；已存在同名远端就 set-url 改成给定地址（用户明确给了目标，
+//     覆盖是意图而不是意外），并把这一步回显出来；
+//   · 推送用 `HEAD`，所以当前分支叫什么都能推。
+//
+// 为什么 `git init` 不带 `-b main`：分支名是用户的 git 配置（init.defaultBranch），
+// 本命令不改它。空仓库首次推上去的分支会被平台设为默认分支，所以 master / main 都
+// 不会有副作用；真正会出问题的是「远端已有提交」，见下。
+//
+// 为什么先查仓库根：`git add -A` / `commit` / `push` 都在 cwd 里跑，而 git 会向上找
+// 仓库——cwd 若只是某个更大仓库的子目录（典型：项目目录恰好落在一个已受版本控制的
+// 父目录里），这一串会作用在那个父仓库上，于是「推送这个项目」变成了「把父仓库整个
+// 推上去」。因此先 `rev-parse --show-toplevel`：根不等于 cwd 就拒绝，并告诉用户根在
+// 哪里。cwd 本身就是根，或压根不是仓库，才继续。
+//
+// 远端已有提交时 push 会被拒（non-fast-forward）——这是整条流程里唯一需要用户判断的
+// 岔路：合并还是覆盖。本命令不做选择，只把两条路连同命令原文写在正文里。
 //
 // 为什么提交是两步而不是一步 `git commit -a`：`-a` 只覆盖【已跟踪】文件的改动，新建
 // 的文件不在其中，而「提交所有更改」必须包含它们。因此先 `add -A` 暂存全部改动
@@ -35,14 +68,26 @@ const TIMEOUT_MS = 300000
 const MAX_OUTPUT_CHARS = 262144
 /** 写死的提交信息：用户与模型都无法指定。 */
 const COMMIT_MESSAGE = '更新'
+/** 初始化分支的提交信息：与日常提交区分开，方便日后回溯「这个仓库是怎么来的」。 */
+const INIT_COMMIT_MESSAGE = '初始化'
 /** 写死的暂存参数：-A 覆盖新文件、修改与删除，即「所有更改」。 */
 const GIT_ADD_ARGS = ['add', '-A']
 /** 写死的提交参数：-m 让 git 不打开编辑器。 */
 const GIT_COMMIT_ARGS = ['commit', '-m', COMMIT_MESSAGE]
 /** 写死的推送参数。 */
 const GIT_PUSH_ARGS = ['push', '-u', 'origin', 'HEAD']
+/**
+ * 探测当前目录在哪个仓库里。
+ *
+ * 用 `--show-toplevel` 而不是 `--git-dir`：后者只回答「是不是仓库」，前者连「仓库根在
+ * 哪里」一起给出，而首次推送必须知道这个——当前目录若只是某个更大仓库的子目录，推上去
+ * 的会是整个大仓库（见下面 runInitPush 的 not-root 分支）。不是仓库时退出码非零。
+ */
+const GIT_PROBE_ARGS = ['rev-parse', '--show-toplevel']
+/** 写死的初始化参数。 */
+const GIT_INIT_ARGS = ['init']
 
-/** 三个动作各自的命令序列；键就是参数词。 */
+/** 三个日常动作各自的命令序列；键就是参数词。 */
 const STEP_SEQUENCES = {
   c: [GIT_ADD_ARGS, GIT_COMMIT_ARGS],
   p: [GIT_PUSH_ARGS],
@@ -59,7 +104,74 @@ const INPUT_ACTIONS = new Map([
   ['cp', 'c&p'],
 ])
 
-const USAGE = '用法：/git c（提交）· /git p（推送）· /git c&p（提交并推送）'
+/** 省略前缀时的默认托管站点。 */
+const DEFAULT_HOST = 'github.com'
+/** owner / repo 允许的字符集：既是 GitHub 的合法集，也顺带堵死参数注入。 */
+const NAME_PATTERN = /^[A-Za-z0-9._-]+$/
+/** git 判断「没有可提交的改动」的措辞（英文与常见本地化）。 */
+const NOTHING_TO_COMMIT = /nothing to commit|no changes added to commit|无文件要提交|工作区干净|没有要提交/
+/** git 判断「origin 已存在」的措辞。 */
+const REMOTE_EXISTS = /already exists|已存在/
+/** git 判断「远端有本地没有的提交」的措辞。 */
+const PUSH_REJECTED = /non-fast-forward|fetch first|\[rejected\]|behind its remote|would be overwritten|failed to push some refs/i
+
+const USAGE = '用法：/git c（提交）· /git p（推送）· /git c&p（提交并推送）· /git <owner>/<repo>（初始化并首次推送）'
+
+/**
+ * 把用户给的仓库坐标解析成规范的远端地址。
+ *
+ * 只做纯字符串判断，不访问网络：`/git` 的目标必须是用户已经建好的仓库，本命令不去
+ * 猜它存不存在（猜错的表现是推送到一个 404 上，git 自己会报清楚）。
+ *
+ * @param {string} raw - `/git` 之后的原始参数。
+ * @returns {{ok: true, host: string, owner: string, repo: string, remoteUrl: string}
+ *   | {ok: false, reason: string}} 解析结果。
+ */
+function parseRepoSpec(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (text.length === 0) return { ok: false, reason: '缺少仓库参数' }
+
+  let ssh = false
+  let host = DEFAULT_HOST
+  let rest = text
+
+  const sshMatch = /^git@([^:/\s]+):(.+)$/.exec(text)
+  if (sshMatch !== null) {
+    ssh = true
+    host = sshMatch[1]
+    rest = sshMatch[2]
+  } else {
+    rest = text.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, '')
+  }
+
+  const segments = rest.split('/').filter((segment) => segment.length > 0)
+  // 两段 = owner/repo（省略前缀）；三段 = host/owner/repo。别的形状一律拒绝，
+  // 而不是尽力猜一个——猜错就是把用户的项目推到一个不存在的地址上。
+  if (segments.length === 3 && !ssh) {
+    host = segments[0]
+    segments.shift()
+  }
+  if (segments.length !== 2) {
+    return { ok: false, reason: `无法从「${text}」解析出 owner/repo（形如 cehnhaiyang/play）` }
+  }
+
+  const owner = segments[0]
+  const repo = segments[1].replace(/\.git$/i, '')
+  for (const part of [host, owner, repo]) {
+    // 首字符为 - 的段会被 git 当成选项，`.` / `..` 会被当成路径跳转，都直接拒绝。
+    if (!NAME_PATTERN.test(part) || part.startsWith('-') || part === '.' || part === '..') {
+      return { ok: false, reason: `「${part}」不是合法的仓库坐标（只允许字母、数字、. _ -）` }
+    }
+  }
+
+  return {
+    ok: true,
+    host,
+    owner,
+    repo,
+    remoteUrl: ssh ? `git@${host}:${owner}/${repo}.git` : `https://${host}/${owner}/${repo}.git`,
+  }
+}
 
 /**
  * 起一个 git 子进程，把输出收成 { stdout, stderr, exitCode, timedOut, spawnError }。
@@ -111,6 +223,26 @@ function runGit(root, args) {
   })
 }
 
+/** 单条命令失败与否：起不来子进程、超时、非零退出都算失败。 */
+function isFailure(result) {
+  return result.spawnError !== null || result.timedOut || result.exitCode !== 0
+}
+
+/** stdout 与 stderr 拼在一起做措辞判断（git 把同一类错误写在哪一路并不稳定）。 */
+function textOf(result) {
+  return `${result.stdout}${result.stderr}`
+}
+
+/**
+ * 规范化路径用于比较：git 在 Windows 上回正斜杠，会话头里的 cwd 是反斜杠，
+ * 盘符大小写也不稳定。只做「同一台机器上同一个目录」这一件事，不做 realpath。
+ * @param {string} value - 路径。
+ * @returns {string} 可比较的形式。
+ */
+function normalizePath(value) {
+  return value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
 /**
  * 按顺序执行一串命令，遇到第一个失败就停。
  * @param {string} root - 会话工作区根目录。
@@ -125,6 +257,75 @@ async function runSequence(root, argsList) {
     if (result.spawnError !== null || result.exitCode !== 0) break
   }
   return runs
+}
+
+/**
+ * 初始化并首次推送：init（按需）→ add -A → commit → remote → push。
+ *
+ * 「nothing to commit」与「origin 已存在」都不算失败：前者说明内容已经在历史里，后者
+ * 说明仓库配过远端。两者都只是让序列往前走一步的理由，因此这里显式吞掉它们并把事实
+ * 记进返回值，由调用方写进正文。
+ *
+ * @param {string} root - 会话工作区根目录。
+ * @param {{remoteUrl: string}} spec - parseRepoSpec 的结果。
+ * @returns {Promise<object>} { runs, outcome, at, fresh, nothingToCommit, remoteReplaced }。
+ */
+async function runInitPush(root, spec) {
+  const runs = []
+  const step = async (args) => {
+    const result = await runGit(root, args)
+    runs.push({ args, result })
+    return result
+  }
+
+  // 探测不渲染：它只回答「要不要 init」和「仓库根在哪」，不是用户要看的一步。
+  const probe = await runGit(root, GIT_PROBE_ARGS)
+  if (probe.spawnError !== null) return { runs, outcome: 'spawn', at: 'probe', detail: probe.spawnError }
+  const toplevel = probe.exitCode === 0 ? probe.stdout.trim() : ''
+  // 当前目录在某个仓库的子目录里：推上去的会是整个仓库，几乎肯定不是用户想要的，
+  // 因此拒绝而不是猜。想把它当成独立项目，就先在它自己的目录里 git init。
+  if (toplevel !== '' && normalizePath(toplevel) !== normalizePath(root)) {
+    return { runs, outcome: 'not-root', at: 'probe', toplevel }
+  }
+  const fresh = toplevel === ''
+  if (fresh) {
+    const init = await step(GIT_INIT_ARGS)
+    if (isFailure(init)) return { runs, outcome: 'failed', at: 'init', fresh }
+  }
+
+  const add = await step(GIT_ADD_ARGS)
+  if (isFailure(add)) return { runs, outcome: 'failed', at: 'add', fresh }
+
+  const commit = await step(['commit', '-m', INIT_COMMIT_MESSAGE])
+  const nothingToCommit = isFailure(commit) && NOTHING_TO_COMMIT.test(textOf(commit))
+  if (isFailure(commit) && !nothingToCommit) return { runs, outcome: 'failed', at: 'commit', fresh }
+
+  const remoteAdd = await step(['remote', 'add', 'origin', spec.remoteUrl])
+  let remoteReplaced = false
+  if (isFailure(remoteAdd)) {
+    if (!REMOTE_EXISTS.test(textOf(remoteAdd))) {
+      return { runs, outcome: 'failed', at: 'remote', fresh, nothingToCommit }
+    }
+    // 已存在不算失败，也不算「改过地址」：先看它现在指向哪里。
+    // 地址本来就对时什么都不做——把一条成功的 set-url 也回显出来只会让人以为改了什么。
+    // 读原始配置而不是 `remote get-url`：后者会套用 url.*.insteadOf 改写，
+    // 配了代理的人会看到一个和配置里不同的地址，于是每次都被误判成「改过地址」。
+    runs.pop()
+    const current = await runGit(root, ['config', '--get', 'remote.origin.url'])
+    const same = current.exitCode === 0 && current.stdout.trim() === spec.remoteUrl
+    if (!same) {
+      const setUrl = await step(['remote', 'set-url', 'origin', spec.remoteUrl])
+      if (isFailure(setUrl)) return { runs, outcome: 'failed', at: 'remote', fresh, nothingToCommit }
+      remoteReplaced = true
+    }
+  }
+
+  const push = await step(GIT_PUSH_ARGS)
+  if (isFailure(push)) {
+    const outcome = PUSH_REJECTED.test(textOf(push)) ? 'rejected' : 'failed'
+    return { runs, outcome, at: 'push', fresh, nothingToCommit, remoteReplaced }
+  }
+  return { runs, outcome: 'pushed', fresh, nothingToCommit, remoteReplaced }
 }
 
 /** 单条命令的正文：stdout，非空 stderr 追加在其后。 */
@@ -164,6 +365,44 @@ function renderResults(runs) {
   return sections.join('\n\n')
 }
 
+/**
+ * 首次推送分支的正文补充：只写用户必须知道的那几句。
+ * @param {object} flow - runInitPush 的返回值。
+ * @param {{owner: string, repo: string, remoteUrl: string}} spec - parseRepoSpec 的结果。
+ * @returns {string[]} 追加到正文的段落。
+ */
+function initPushNotes(flow, spec) {
+  const notes = []
+  const label = `${spec.owner}/${spec.repo}`
+  if (flow.remoteReplaced === true) {
+    notes.push(`origin 原本指向别的地址，已改为 ${spec.remoteUrl}。`)
+  }  if (flow.nothingToCommit === true) {
+    notes.push('工作区没有可提交的改动，已直接推送仓库里已有的提交。')
+  }
+  if (flow.outcome === 'pushed') {
+    notes.push(`已推送到 ${label}（${spec.remoteUrl}）。`)
+  }
+  if (flow.outcome === 'rejected') {
+    notes.push([
+      `远端 ${label} 已经有本地没有的提交（多半是建仓库时勾了 README / 许可证），git 拒绝了这次推送。`,
+      '二选一：',
+      '  · 合并远端历史后重推：git pull --allow-unrelated-histories origin HEAD，然后 /git p',
+      '  · 用本地覆盖远端：git push -u --force origin HEAD',
+    ].join('\n'))
+  }
+  if (flow.outcome === 'not-root') {
+    notes.push([
+      `当前目录不是仓库根，而是 ${flow.toplevel} 的子目录。`,
+      `/git ${label} 会把整个 ${flow.toplevel} 推上去，因此已拒绝。`,
+      '要把它当成独立项目推送，先在当前目录执行 git init；要在那个仓库上提交推送，用 /git c&p。',
+    ].join('\n'))
+  }
+  if (flow.outcome === 'spawn') {
+    notes.push(`无法执行 git：${flow.detail}`)
+  }
+  return notes
+}
+
 module.exports = {
   name: 'command-git',
   inject: ['commands'],
@@ -174,8 +413,8 @@ module.exports = {
 
     commands.register({
       name: 'git',
-      description: '提交 / 推送当前会话工作区的仓库（c 提交，p 推送，c&p 提交并推送）',
-      input: { hint: 'c | p | c&p' },
+      description: '提交 / 推送当前会话工作区的仓库（c 提交，p 推送，c&p 提交并推送，<owner>/<repo> 初始化并首次推送到该远端仓库）',
+      input: { hint: 'c | p | c&p | owner/repo' },
       handler: async ({ agent, rawInput }) => {
         // 仓库位置取自会话头，不取自参数：用户输入只挑动作，改不了 cwd。
         const root = agent && agent.session ? agent.session.header.cwd : undefined
@@ -184,12 +423,17 @@ module.exports = {
         }
 
         const word = typeof rawInput === 'string' ? rawInput.replace(/\s+/g, '').toLowerCase() : ''
+        if (word.length === 0) return { kind: 'error', text: `缺少动作参数。${USAGE}` }
+
         const action = INPUT_ACTIONS.get(word)
         if (action === undefined) {
-          return {
-            kind: 'error',
-            text: word.length === 0 ? `缺少动作参数。${USAGE}` : `无法识别的动作「${word}」。${USAGE}`,
-          }
+          // 不是三个日常动作，就走首次推送：参数必须能解析成 owner/repo，否则给用法。
+          const spec = parseRepoSpec(rawInput)
+          if (spec.ok !== true) return { kind: 'error', text: `${spec.reason}。${USAGE}` }
+          const flow = await runInitPush(root, spec)
+          const parts = [renderResults(flow.runs), ...initPushNotes(flow, spec)]
+          const failed = flow.outcome !== 'pushed'
+          return { kind: failed ? 'error' : 'success', text: parts.filter((part) => part.length > 0).join('\n\n') }
         }
 
         const runs = await runSequence(root, STEP_SEQUENCES[action])
@@ -199,7 +443,7 @@ module.exports = {
         const commitRun = runs.find(({ args }) => args[0] === 'commit')
         const nothingToCommit = commitRun !== undefined
           && commitRun.result.exitCode !== 0
-          && /nothing to commit|无文件要提交|工作区干净/.test(`${commitRun.result.stdout}${commitRun.result.stderr}`)
+          && NOTHING_TO_COMMIT.test(textOf(commitRun.result))
         if (nothingToCommit) parts.push('工作区没有可提交的改动。若只想推送已有的提交，用 /git p。')
 
         return { kind: failed ? 'error' : 'success', text: parts.join('\n\n') }
