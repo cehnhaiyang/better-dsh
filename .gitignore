@@ -14,3 +14,5 @@ new
 cache
 tools
 llm-deepseek
+# 临时脚本 / 日志，用完即删。
+tmp
