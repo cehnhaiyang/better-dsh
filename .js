@@ -47,6 +47,17 @@
 //        本地手写资源：宿主半边按上游模块边界拆成 lib/ 下六个 ESM 文件，客户端半边是
 //        单文件加载器交接格式。宿主半边 import 了 @deepseek-ai 裸说明符，因此与
 //        msg-edit 一样是 link: 依赖，理由见第 4.11 节。
+//      - `session-export-surface.js`：让「复制会话为 Markdown」只导出会话列表里真实
+//        存在的内容。上游导出走 `sessionQuery.readSession()` 拿完整原始日志，而
+//        `formatSessionMarkdown` 只认 `surfaceOp === 'append'`，于是回退（rewind）
+//        遮蔽掉的整段历史照样被复制出来。本插件在 `readSession` 上套一层壳，先把日志
+//        折叠成当前 surface 再交给原格式化器 —— 不改路由、不复制导出流水线，理由见
+//        文件头与第 4.12 节。
+//      - `strip-refusal-tail.js`：去掉模型输出尾部的固定拒答句（`Sorry, I can't
+//        respond to this question.`）。在 `ctx.llm` 的两条出口上做尾部缓冲过滤，
+//        因此落盘的 assistant/message、实时帧与后续历史都是去掉之后的文本。必须
+//        在流上做：assistant/message 的 surface 替换被日志格式禁止，消息一旦落盘
+//        就改不了，理由见第 4.13 节。
 //      - `~/.dsh/tools.js`：自定义工具集的唯一实现（js / delete / browser）。工具
 //        **不是**全局挂载的：预设用占位名 `better-dsh:tools` + `config: { tools: [...] }`
 //        声明自己要用哪几个，脚本在生成预设声明时把占位名改写成本机的 file:// 绝对
@@ -1235,6 +1246,8 @@ const exploreCommandPath = path.join(PLUGINS_DIR, 'explore-command.js')
 const gitCommandPath = path.join(PLUGINS_DIR, 'git-command.js')
 const injectCommandPath = path.join(PLUGINS_DIR, 'inject-command.js')
 const idleGuardPath = path.join(PLUGINS_DIR, 'idle-guard.js')
+const sessionExportSurfacePath = path.join(PLUGINS_DIR, 'session-export-surface.js')
+const stripRefusalTailPath = path.join(PLUGINS_DIR, 'strip-refusal-tail.js')
 const IDLE_ARM_DIR = path.join(PLUGINS_DIR, 'idle-arm')
 const IDLE_ARM_HOST = path.join(IDLE_ARM_DIR, 'lib', 'index.js')
 
@@ -1249,7 +1262,7 @@ const IDLE_ARM_HOST = path.join(IDLE_ARM_DIR, 'lib', 'index.js')
  */
 function verifyHostPlugins() {
   const problems = []
-  for (const file of [creativeWorkflowPath, reflectCommandPath, hotreloadMeterPath, exploreCommandPath, gitCommandPath, injectCommandPath, idleGuardPath]) {
+  for (const file of [creativeWorkflowPath, reflectCommandPath, hotreloadMeterPath, exploreCommandPath, gitCommandPath, injectCommandPath, idleGuardPath, sessionExportSurfacePath, stripRefusalTailPath]) {
     if (!fs.existsSync(file)) {
       problems.push(`缺少 ${file}`)
       continue
@@ -2035,6 +2048,8 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
   const absMsgEdit = pathToFileURL(MSG_EDIT_HOST).href
   const absMdImport = pathToFileURL(MD_IMPORT_HOST).href
   const absRewind = pathToFileURL(REWIND_HOST).href
+  const absSessionExportSurface = pathToFileURL(sessionExportSurfacePath).href
+  const absStripRefusalTail = pathToFileURL(stripRefusalTailPath).href
 
   // 1. host 层不启用 compaction-basic，并摘除该层残留的启用行。
   //    dsh-web-app bundle 明确把该 host 行置为 disabled，压缩后端整体位于
@@ -2195,6 +2210,27 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
     patchContent = spliceBeforeManaged(`- insert:\n    - id: rewind\n      name: ${absRewind}`)
   } else {
     patchContent = patchContent.replace(/(- id: rewind\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absRewind}`)
+  }
+
+  // 4.12 挂载 session-export-surface（复制会话为 Markdown 只导出当前 surface）。
+  //      它不注册路由、不改前端，只在 sessionQuery.readSession 上套一层壳 ——
+  //      /api/session.markdown 已被 dsh-session-log-export 注册成精确 Fetch 路由
+  //      （重复注册会抛错），而 readSession 全仓只有它一个调用方，因此这是唯一
+  //      不用复制整条导出流水线的接入点。幂等判据用条目 id `session-export-surface`。
+  if (!patchContent.includes('- id: session-export-surface\n')) {
+    patchContent = spliceBeforeManaged(`- insert:\n    - id: session-export-surface\n      name: ${absSessionExportSurface}`)
+  } else {
+    patchContent = patchContent.replace(/(- id: session-export-surface\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absSessionExportSurface}`)
+  }
+
+  // 4.13 挂载 strip-refusal-tail（去掉模型输出尾部的固定拒答句）。
+  //      不注册路由、不改前端，只在 ctx.llm 的两条出口上做尾部缓冲过滤：
+  //      prepareCall() 返回的 preparedCall.stream（agent-loop 的正常路径）与
+  //      llm.stream（无适配器绑定时的兜底）。幂等判据用条目 id `strip-refusal-tail`。
+  if (!patchContent.includes('- id: strip-refusal-tail\n')) {
+    patchContent = spliceBeforeManaged(`- insert:\n    - id: strip-refusal-tail\n      name: ${absStripRefusalTail}`)
+  } else {
+    patchContent = patchContent.replace(/(- id: strip-refusal-tail\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absStripRefusalTail}`)
   }
 
   // 注意：自定义工具集**不**在这里挂载。tools.js 只提供实现，一个预设能用哪几个
