@@ -522,12 +522,33 @@ function toolResultData(call, turn, step) {
 }
 
 /**
+ * The placeholder system prompt an imported Session starts with.
+ *
+ * The session format reserves the first surface node for a `system/message` and
+ * keeps it protected: a log that opens with a user message is accepted when it
+ * is written — the live append path only checks that rule while replaying a log
+ * — and then rejected on every later load, so the first in-history prompt the
+ * agent loop commits corrupts the Session irrecoverably.
+ *
+ * The transcript carries no system prompt, so the node is empty. That is the
+ * same state the agent loop writes for a Session whose prompt is not in
+ * history: the first later step replaces this node with the rendered prompt, or
+ * appends it beside a protected head.
+ *
+ * @returns a system message with no content blocks.
+ */
+function emptySystemMessage() {
+  return { role: 'system', content: [], source: { kind: 'system-prompt' }, id: randomUUID() };
+}
+
+/**
  * Build the complete, seq-numbered event log for one imported transcript.
  *
  * The result is a valid log for a Session header with `isSeeded: false`: it
  * starts at seq 0, is contiguous, and brackets every turn so a reader folds a
  * balanced transcript. Surface events carry the `append` marker the log
- * requires of anything that produces a message.
+ * requires of anything that produces a message, and the first surface event is
+ * the protected `system/message` head.
  *
  * One step per assistant message is not a stylistic choice: the log rejects a
  * `tool/call` or `tool/result` whose turn/step coordinates do not match the open
@@ -567,6 +588,11 @@ export function buildSessionEvents(parsed, options = {}) {
     steps.forEach((step, stepIndex) => {
       const stepOrdinal = stepIndex + 1;
       push('step/start', { turn: ordinal, step: stepOrdinal });
+      // The head opens the surface before anything else claims a node; it lives
+      // inside the first step because a `system/message` must name an open one.
+      if (ordinal === 1 && stepOrdinal === 1) {
+        push('system/message', { turn: ordinal, step: stepOrdinal, message: emptySystemMessage() }, 'append');
+      }
       if (stepIndex === 0 && turn.user !== null) {
         push(
           'user/message',

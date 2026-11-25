@@ -586,7 +586,22 @@ check('corpus: tool work actually restored', restoredCalls > 0 && restoredResult
 {
   const { events } = importDocument('> a\n\nb\n\n> c\n\nd\n');
   check('time: strictly increasing', events.every((event, index) => index === 0 || event.time > events[index - 1].time));
-  check('time: bracketed turn structure', events.map((e) => e.type).join(',') === 'turn/start,step/start,user/message,assistant/message,step/end,turn/end,turn/start,step/start,user/message,assistant/message,step/end,turn/end');
+  check('time: bracketed turn structure', events.map((e) => e.type).join(',') === 'turn/start,step/start,system/message,user/message,assistant/message,step/end,turn/end,turn/start,step/start,user/message,assistant/message,step/end,turn/end');
+}
+//#endregion
+
+//#region 10. The log opens with the protected system head
+// The format reserves the first surface node for `system/message` and only
+// enforces it while replaying a log: a headless import keeps loading until the
+// agent loop commits the first in-history prompt, which then makes the Session
+// unloadable. The head is therefore structural, not cosmetic.
+{
+  const { events } = importDocument('> q\n\na\n\n> r\n\nb\n');
+  const head = events.find((event) => event.surfaceOp !== undefined);
+  check('head: the first surface event is a system/message', head?.type === 'system/message', String(head?.type));
+  check('head: it carries no invented prompt', head?.data.message.content.length === 0);
+  check('head: it names the first open step', head?.data.turn === 1 && head?.data.step === 1);
+  check('head: it is the only system message', events.filter((e) => e.type === 'system/message').length === 1);
 }
 //#endregion
 

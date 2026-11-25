@@ -117,7 +117,9 @@ check('stored header carries no agentPreset', stored?.header.agentPreset === und
 const readHandle = await persistence.open(payload.sessionId, 'read');
 const read = await readHandle.read(0, undefined);
 await readHandle.close();
-check('read returns the full log', read.events.length === payload.turns * 6 + 1 + 5, `got ${read.events.length}`);
+// Title, the protected system head, one bracketed turn per payload turn, and
+// the second turn's extra step plus its tool call and result.
+check('read returns the full log', read.events.length === payload.turns * 6 + 2 + 5, `got ${read.events.length}`);
 check('read events start at seq 0 and are contiguous', read.events.every((event, index) => event.seq === index));
 check('every stored event passes the real validator', read.events.every((event) => adoptSessionEvent(event) === event));
 check('the tool call was stored', read.events.filter((e) => e.type === 'tool/call').length === 1);
