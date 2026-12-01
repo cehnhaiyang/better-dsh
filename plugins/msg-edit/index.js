@@ -6,7 +6,8 @@
  * projection registered here turns that record into the model-visible history
  * the next request is built from. The durable assistant message keeps its
  * identity and its recorded text forever; what changes is the derived message
- * the loop sends.
+ * the loop sends — and, with the same decisions read back out of the log, what
+ * the transcript, the copy button, and the Markdown export show.
  *
  * Why a projection rather than a surface replacement: `assistant/message`
  * embeds its provider stream and is forbidden from carrying `sourceEventSeqs`,
@@ -167,31 +168,36 @@ function resolveTarget(index, messageId) {
 }
 
 /**
- * Build the replacement content for an edited message.
+ * Rewrite one content block list under a replacement, keeping every non-text block.
  *
- * Only `text` blocks are replaced; every other block keeps its position.
- * Dropping a `tool-call` block would orphan its result and the provider would
- * reject the next request, so an edit is scoped to the prose a human can see.
- * A message with no text block is therefore not editable: there is nothing to
- * rewrite, and silently changing its tool calls would break the transcript.
+ * Only `text` blocks are replaced; every other block keeps its position. Dropping
+ * a `tool-call` block would orphan its result and the provider would reject the
+ * next request, so an edit is scoped to the prose a human can see. A message with
+ * no text block has nothing to rewrite, and silently changing its tool calls
+ * would break the transcript.
  *
- * @param {ReadonlyArray<object>} content - the durable message content.
+ * Returning `undefined` instead of throwing is deliberate: every *reader* (the
+ * projection that feeds the model, the export view) meets such a message and must
+ * keep it as recorded, because refusing would make the Session unreadable. Only
+ * the writer turns that case into a refusal — see {@link resolveRecord}.
+ *
+ * @param {unknown} content - the durable message content; anything but an array
+ *   has no blocks to rewrite.
  * @param {string} text - the replacement prose.
- * @returns {object[]} content blocks with the text block first.
- * @throws {EditError} when the message carries no text block.
+ * @returns {object[]|undefined} blocks with the text block first, or undefined
+ *   when the message carries no text block.
  */
-function replacementContent(content, text) {
-  const others = content.filter((block) => block?.type !== 'text');
-  if (others.length === content.length) {
-    throw new EditError('not-editable', 'this message has no text to edit');
-  }
+function rewriteContent(content, text) {
+  const blocks = Array.isArray(content) ? content : [];
+  const others = blocks.filter((block) => block?.type !== 'text');
+  if (others.length === blocks.length) return undefined;
   return text === '' ? others : [{ type: 'text', text }, ...others];
 }
 
 /**
- * Validate one request and resolve the record it should append.
+ * Validate that one message can be edited, and describe the record to append.
  *
- * Both the live and cold paths must reach the same decision, so the resolution
+ * Both the live and the cold path must reach the same decision, so the resolution
  * lives here rather than in either path.
  *
  * @param {ReadonlyArray<object>} events - the complete event log in seq order.
@@ -202,7 +208,9 @@ function replacementContent(content, text) {
  */
 function resolveRecord(events, surface, request) {
   const target = resolveTarget(assistantIndex(events, surface), request.messageId);
-  replacementContent(target.data.message.content, request.text);
+  if (rewriteContent(target.data.message.content, request.text) === undefined) {
+    throw new EditError('not-editable', 'this message has no text to edit');
+  }
   return { op: 'edit', messageIds: [request.messageId], text: request.text };
 }
 
@@ -345,10 +353,15 @@ async function messageResponse(ctx, request) {
  * describes a complete replacement. The event's own message is the fallback for
  * the first edit of a message, which has no projection in force yet.
  *
+ * A target that is no longer on the surface (a later compaction shadowed it) or
+ * that recorded no text block simply contributes nothing: the log is
+ * append-only, and a decision about history the model no longer sees must never
+ * make the Session unreadable.
+ *
  * @param {object} event - the committed record.
  * @param {object} context - history preceding this decision.
  * @returns {Map<number, object>} changed messages keyed by target seq.
- * @throws {Error} when the record cannot be applied to this history.
+ * @throws {Error} when the record itself is malformed.
  */
 function project(event, context) {
   const { op, messageIds, text } = event.data ?? {};
@@ -365,17 +378,76 @@ function project(event, context) {
     if (!wanted.has(source.data?.message?.id)) continue;
     const original = context.messages.get(seq) ?? source.data.message;
     if (original === null || original === undefined) throw new Error(`msg-edit: no message at seq ${seq} to edit`);
-    const others = original.content.filter((block) => block?.type !== 'text');
-    updates.set(seq, { ...original, content: text === '' ? others : [{ type: 'text', text }, ...others] });
+    const content = rewriteContent(original.content, text);
+    if (content !== undefined) updates.set(seq, { ...original, content });
   }
-  // A target that is no longer on the surface (a later compaction shadowed it)
-  // simply contributes nothing: the log is append-only, and a decision about
-  // history the model no longer sees must never make the Session unreadable.
   return updates;
 }
 
 /**
- * Mount the projection and the read/write route.
+ * Rewrite one durable event under the current decisions.
+ *
+ * Only `assistant/message` carries prose a decision can own, and only its
+ * `data.message` is rebuilt: the envelope (seq, time, surface marker) is copied
+ * unchanged, so a consumer that reads the surface still sees the same event with
+ * the same identity and position. The returned objects are fresh, because every
+ * message inside a stored event is deeply frozen.
+ *
+ * @param {object} event - one durable event.
+ * @param {Record<string, string>} edited - message identity to replacement text.
+ * @returns {object} the same event, or a copy carrying the replacement prose.
+ */
+function editedEvent(event, edited) {
+  if (event?.type !== 'assistant/message') return event;
+  const message = event.data?.message;
+  if (message === null || typeof message !== 'object') return event;
+  const text = edited[message.id];
+  if (typeof text !== 'string') return event;
+  const content = rewriteContent(message.content, text);
+  if (content === undefined) return event;
+  return { ...event, data: { ...event.data, message: { ...message, content } } };
+}
+
+/** Marks a `sessionQuery.readSession` that already carries the decisions. */
+const EXPORT_INSTALLED = Symbol.for('dsh-msg-edit.export-installed');
+
+/**
+ * Make the Markdown export read the edited text.
+ *
+ * `dsh-session-log-export` formats whatever `sessionQuery.readSession()` returns,
+ * and that is the raw log — so the transcript export showed the recorded text no
+ * matter what the browser displayed or the model received. Installing the same
+ * decisions on the way out closes that gap without a second export pipeline, and
+ * it is the only production caller of `readSession`, so nothing else starts
+ * seeing rewritten history by accident.
+ *
+ * A log with no decision is returned as the caller's own object, so Sessions this
+ * plugin has never been used on are byte-identical to before.
+ *
+ * @param {object} query - the `sessionQuery` service instance.
+ * @returns {(() => void)|undefined} undo, or undefined when already installed.
+ */
+function installExportView(query) {
+  if (query === null || typeof query !== 'object') return undefined;
+  if (typeof query.readSession !== 'function' || query[EXPORT_INSTALLED] === true) return undefined;
+  const original = query.readSession;
+  const define = (value) => Object.defineProperty(query, 'readSession', { configurable: true, writable: true, value });
+  define(async function readSession(sessionId) {
+    const snapshot = await original.call(this, sessionId);
+    const events = Array.isArray(snapshot?.events) ? snapshot.events : [];
+    const { edited } = foldDecisions(events);
+    if (Object.keys(edited).length === 0) return snapshot;
+    return { ...snapshot, events: events.map((event) => editedEvent(event, edited)) };
+  });
+  Object.defineProperty(query, EXPORT_INSTALLED, { value: true, configurable: true });
+  return () => {
+    delete query[EXPORT_INSTALLED];
+    define(original);
+  };
+}
+
+/**
+ * Mount the projection, the read/write route, and the export view.
  * @param {object} ctx - host context.
  */
 export function apply(ctx) {
@@ -395,7 +467,19 @@ export function apply(ctx) {
     }),
     'msg-edit: message route',
   );
+  // `sessionQuery` may land after this plugin, or not at all in a partial
+  // profile, so the wrapper waits for it in a nested fiber: losing it costs the
+  // export view, never the pencil.
+  const mountExport = (host) => host.effect(
+    () => installExportView(host.get('sessionQuery')),
+    'msg-edit: markdown export view',
+  );
+  if (typeof ctx.inject === 'function') ctx.inject(['sessionQuery'], mountExport);
+  else mountExport(ctx);
 }
+
+/** The interpreter internals the verifiers drive directly (the projection itself is reached through `apply`). */
+export { foldDecisions, installExportView, editedEvent };
 
 /** `connection` carries the route registry; the stores are read through `ctx.get` so a partial profile still loads. */
 export const inject = ['connection'];

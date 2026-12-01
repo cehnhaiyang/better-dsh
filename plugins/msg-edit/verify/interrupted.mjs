@@ -8,11 +8,11 @@
 //
 // Run with the peer-resolution hook:
 //   node --import ./verify/register-hook.mjs verify/interrupted.mjs
-import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { createHash, createHmac } from 'node:crypto'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { zstdDecompressSync } from 'node:zlib'
+import { readFrames, removeTailRecords, rowsOf } from './log-file.mjs'
 
 const root = 'C:/Users/q1505/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai'
 const SESSIONS = 'C:/Users/q1505/.dsh/sessions'
@@ -175,35 +175,6 @@ async function read(sessionId) {
 }
 
 //#region live proof against the running server
-/** Decode one Session's physical log into frames, keeping frame boundaries. */
-function readFrames(file) {
-  const buffer = readFileSync(file)
-  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
-  const starts = []
-  let at = -1
-  while ((at = buffer.indexOf(magic, at + 1)) !== -1) starts.push(at)
-  const frames = []
-  for (let i = 0; i < starts.length; i += 1) {
-    const from = starts[i]
-    const to = i + 1 < starts.length ? starts[i + 1] : buffer.length
-    let text
-    try { text = zstdDecompressSync(buffer.subarray(from, to)).toString('utf8') } catch { continue }
-    frames.push({ from, to, lines: text.split('\n').filter((line) => line !== '') })
-  }
-  // `complete` means every byte range decoded: only then can the file be
-  // rewritten from these frames without dropping anything.
-  return { buffer, frames, complete: frames.length === starts.length }
-}
-
-/** Rows of one log, header included; undefined when a frame did not decode. */
-function rowsOf(file) {
-  const { frames, complete } = readFrames(file)
-  if (!complete) return undefined
-  return frames.flatMap((frame) => frame.lines).flatMap((line) => {
-    try { return [JSON.parse(line)] } catch { return [] }
-  })
-}
-
 /**
  * The oldest interrupted reply that carries text AND is still on its Session's
  * current surface: old Sessions are the ones no browser holds open, so the probe
@@ -291,15 +262,13 @@ if (target !== undefined) {
       body: JSON.stringify({ sessionId: target.sessionId, messageId: target.messageId, text: target.text }),
     })
   }
-  const { buffer, frames, complete } = readFrames(target.file)
-  const keep = frames.filter((frame) => !frame.lines.some((line) => JSON.parse(line).type === RECORD_TYPE))
-  if (!complete) {
-    failures.push('the probe target log did not decode frame-for-frame; its records were left in place')
-  } else if (keep.length !== frames.length) {
-    writeFileSync(target.file, Buffer.concat(keep.map((frame) => buffer.subarray(frame.from, frame.to))))
+  const cleanup = removeTailRecords(target.file, RECORD_TYPE)
+  if (cleanup.removed > 0 || cleanup.reason === undefined) {
+    check('the probe records are removed', (rowsOf(target.file) ?? []).slice(1).every((row) => row.type !== RECORD_TYPE))
+  } else {
+    skipped.push(`probe cleanup — ${cleanup.reason}`)
   }
   const rows = rowsOf(target.file) ?? []
-  check('the probe records are removed', rows.slice(1).every((row) => row.type !== RECORD_TYPE))
   check('the cleaned log is still dense', rows.length > 0 && rows.slice(1).every((row, index) => row.seq === index))
   let restored = rows.length > 0
   try {

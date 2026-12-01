@@ -8,7 +8,7 @@ const llm = await import(pathToFileURL(`${root}/dsh-llm/lib/index.js`).href)
 const { sessionFormatCatalog } = await import(pathToFileURL(`${root}/dsh-session-format-catalog/lib/index.js`).href)
 
 const host = await import(pathToFileURL('C:/Users/q1505/.dsh/plugins/msg-edit/index.js').href)
-const { RECORD_TYPE, apply } = host
+const { RECORD_TYPE, apply, installExportView } = host
 
 let passed = 0
 const failures = []
@@ -20,17 +20,39 @@ const check = (label, condition, detail = '') => {
 // Mount against a stub context so the REAL registered projection is under test.
 const registered = []
 let route
-apply({
-  get: (name) => (name === 'sessions' ? { registerMessageProjection: (def) => { registered.push(def) } } : undefined),
+// `apply` installs the export view from a nested fiber that waits for
+// `sessionQuery`, so the stub has to offer `inject` the way Cordis does.
+let exportQuery
+const stubCtx = {
+  get: (name) => (name === 'sessions' ? { registerMessageProjection: (def) => { registered.push(def) } } : name === 'sessionQuery' ? exportQuery : undefined),
   effect: (run) => run(),
+  inject: (_names, callback) => callback(stubCtx),
   connection: { fetch: { register: (spec) => { route = spec; return () => {} } } },
   logger: { warn: () => {} },
-})
+}
+apply(stubCtx)
 check('registers exactly one projection', registered.length === 1, `got ${registered.length}`)
 const projection = registered[0]
 check('projection owns the record type', projection?.type === RECORD_TYPE, String(projection?.type))
 check('route serves GET and POST', route?.methods?.includes('GET') === true && route?.methods?.includes('POST') === true)
 check('the route is the edit route', route?.path === '/api/session.message', String(route?.path))
+
+// The export view is installed through that nested fiber, not by reaching into
+// `ctx` at mount time: a profile without `sessionQuery` must still get the pencil.
+{
+  const seen = []
+  const spy = { readSession: async () => { seen.push('called'); return { events: [] } } }
+  const ctx2 = {
+    get: (name) => (name === 'sessions' ? { registerMessageProjection: () => () => {} } : name === 'sessionQuery' ? spy : undefined),
+    effect: (run) => run(),
+    inject: (_names, callback) => callback(ctx2),
+    connection: { fetch: { register: () => () => {} } },
+    logger: { warn: () => {} },
+  }
+  apply(ctx2)
+  await spy.readSession('x')
+  check('apply installs the export view through the nested fiber', seen.length === 1, String(seen.length))
+}
 
 const HEADER = (id) => ({ version: 4, id, createdAt: 1_700_000_000_000, isSeeded: false, delegationDepth: 0 })
 
@@ -151,6 +173,86 @@ function roundTrip(session, projections) {
     threw = true
   }
   check('a delete record is rejected by the projection', threw)
+}
+
+// 8. The Markdown export reads the edited prose.
+//
+// `dsh-session-log-export` formats `sessionQuery.readSession()` verbatim, so the
+// export had to carry the decisions too — the transcript export was the recorded
+// text no matter what the browser showed.
+{
+  /** Build one edited Session and hand back its detached read snapshot. */
+  const servedSession = () => {
+    const session = build('export')
+    appendPluginRecord(session, RECORD_TYPE, { op: 'edit', messageIds: [assistantId(session)], text: 'EXPORTED' })
+    const rows = [sessionFormatCatalog.encodeCurrentHeader(session.header, 0)]
+    for (const event of session.snapshotEvents()) rows.push(sessionFormatCatalog.encodeCurrentEvent(event))
+    const restore = sessionFormatCatalog.createRestore(rows[0], { recovery: 'strict', validation: 'current' })
+    for (const row of rows.slice(1)) restore.decodeRow(row)
+    return restore.finish()
+  }
+  const plainSession = () => {
+    const session = build('export')
+    const rows = [sessionFormatCatalog.encodeCurrentHeader(session.header, 0)]
+    for (const event of session.snapshotEvents()) rows.push(sessionFormatCatalog.encodeCurrentEvent(event))
+    const restore = sessionFormatCatalog.createRestore(rows[0], { recovery: 'strict', validation: 'current' })
+    for (const row of rows.slice(1)) restore.decodeRow(row)
+    return restore.finish()
+  }
+  const assistantText = (events) => events.find((event) => event.type === 'assistant/message')?.data.message.content.find((block) => block.type === 'text')?.text
+
+  // An unedited log is returned exactly as the caller returned it.
+  const plain = plainSession()
+  const original = async () => plain
+  const query = { readSession: original }
+  const undo = installExportView(query)
+  check('the export view is installed', typeof undo === 'function')
+  check('a second install is a no-op', installExportView(query) === undefined)
+  check('an unedited log passes through untouched', await query.readSession() === plain)
+  undo()
+  check('the undo restores the original read', query.readSession === original)
+  check('the undo frees the view for a later install', typeof installExportView(query) === 'function')
+
+  // An edited log is rewritten on the way out, with the envelope intact and the
+  // stored event object left alone.
+  let served
+  const query2 = { readSession: async () => (served = servedSession()) }
+  const undo2 = installExportView(query2)
+  const snapshot = await query2.readSession()
+  const rawAssistant = served.events.find((event) => event.type === 'assistant/message')
+  const assistant = snapshot.events.find((event) => event.type === 'assistant/message')
+  check('the export carries the replacement', assistantText(snapshot.events) === 'EXPORTED', assistantText(snapshot.events))
+  check('the rewritten event keeps its type', assistant.type === 'assistant/message')
+  check('the rewritten event keeps its surface marker', assistant.surfaceOp === 'append')
+  check('the stored event is left unmutated', assistantText([rawAssistant]) === 'answer one', assistantText([rawAssistant]))
+  check('the stored event is not the returned one', assistant !== rawAssistant)
+  undo2()
+  check('the undo restores the recorded text', assistantText((await query2.readSession()).events) === 'answer one')
+}
+
+// 9. The live Session applies a projection registered after it was created.
+//
+// `SessionStore` hands its own `projections` array to every Session it prepares,
+// and `registerMessageProjection` pushes into that array; so a plugin loaded
+// after the Session was opened still reaches it. That array is what the agent
+// loop reads through `deriveMessages()` when it builds the next request, which
+// is the whole point of the edit: it has to be in the text the model sees.
+{
+  const projections = []
+  const session = Session.create('live', [], HEADER('live'), 0, projections)
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', { turn: 1, step: 1 })
+  session.append('user/message', llm.createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+  session.append('assistant/message', {
+    turn: 1, step: 1,
+    message: llm.createAssistantMessage({ content: [{ type: 'text', text: 'answer one' }], source: { provider: 'p', model: 'm' } }),
+    stream: [],
+  }, { surfaceOp: 'append' })
+  // The Session already exists; the plugin registers afterwards.
+  projections.push(projection)
+  appendPluginRecord(session, RECORD_TYPE, { op: 'edit', messageIds: [session.deriveMessages().find((message) => message.role === 'assistant').id], text: 'LATER' })
+  check('a projection registered after creation is applied', textOf(session.deriveMessages().find((message) => message.role === 'assistant')) === 'LATER')
+  check('the edit is durable in the log', session.snapshotEvents().some((event) => event.type === RECORD_TYPE))
 }
 
 console.log(`\n${passed} checks passed, ${failures.length} failed`)

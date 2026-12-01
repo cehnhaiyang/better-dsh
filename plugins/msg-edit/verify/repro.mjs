@@ -141,15 +141,28 @@ const chatSnapshot = {
       : undefined),
   },
 }
+// The retained set is what the decision bootstrap loads for; one row with no
+// retention must not produce a fetch.
+const listSnapshot = {
+  ids: ['session-open', 'session-closed'],
+  byId: {
+    'session-open': { id: 'session-open', retainedBy: { chat: 1 } },
+    'session-closed': { id: 'session-closed', retainedBy: {} },
+  },
+}
+const listSubscribers = []
 const uiConversation = {
   views: { entries: () => [], subscribe: () => () => {} },
   binding: () => ({ target: () => ({ getSnapshot: () => chatSnapshot }) }),
-  sessions: { list: { getSnapshot: () => ({ ids: [], byId: {} }) } },
+  sessions: { list: { getSnapshot: () => listSnapshot } },
 }
+const sessions = { list: { getSnapshot: () => listSnapshot, subscribe: (listener) => { listSubscribers.push(listener); return () => {} } } }
 const ctx = {
   effect: (run) => run(),
-  get: (name) => (name === 'uiConversation' ? uiConversation : undefined),
-  inject: (names, callback) => { callback({ get: () => uiConversation }) },
+  get: (name) => (name === 'uiConversation' ? uiConversation : name === 'sessions' ? sessions : undefined),
+  // Both plugins use `inject` to wait for a service; give the child the same
+  // access to the stub services so both branches run.
+  inject: (names, callback) => { callback({ get: ctx.get, effect: (run) => run() }) },
   slots,
   locale: {
     register: (ns, dictionaries) => { localeDictionaries.push({ ns, dictionaries }); return () => {} },
@@ -157,11 +170,25 @@ const ctx = {
   },
 }
 
+// --- capture the decisions the client asks for -------------------------------
+/** Host responses to feed the decision reader, keyed by path. */
+const decisionResponses = {}
+/** Every URL the client fetched, in order. */
+const fetched = []
+const fetchStub = async (input) => {
+  const url = String(input)
+  fetched.push(url)
+  return {
+    ok: true,
+    json: async () => decisionResponses[url] ?? { revision: 0, edited: {} },
+  }
+}
+
 // --- run it ------------------------------------------------------------------
 const code = readFileSync(CLIENT, 'utf8')
 let loadError
 try {
-  new Function('window', 'document', 'fetch', code)(globalThis.window, globalThis.document, () => { throw new Error('no network') })
+  new Function('window', 'document', 'fetch', code)(globalThis.window, globalThis.document, fetchStub)
 } catch (error) {
   loadError = error
 }
@@ -178,6 +205,21 @@ try {
 }
 check('apply() does not throw', applyError === undefined, String(applyError))
 check('registers the dictionaries', localeDictionaries.length === 1)
+
+// The bootstrap loads decisions for the retained Session only, and loads again
+// when the retained set changes — but not on every unrelated list update.
+check('the retained Session is loaded', fetched.some((url) => url.includes('sessionId=session-open')), String(fetched))
+check('an unretained Session is never loaded', !fetched.some((url) => url.includes('sessionId=session-closed')), String(fetched))
+decisionResponses['api/session.message?sessionId=session-closed'] = { revision: 1, edited: { m1: 'host replacement' } }
+listSnapshot.byId['session-closed'].retainedBy = { chat: 1 }
+listSubscribers.forEach((listener) => listener())
+check('a changed retained set loads again', fetched.some((url) => url.includes('sessionId=session-closed')), String(fetched))
+check('a change to a retained row alone does not reload', (() => {
+  const count = fetched.length
+  listSnapshot.byId['session-open'] = { id: 'session-open', retainedBy: { chat: 1 }, running: true }
+  listSubscribers.forEach((listener) => listener())
+  return fetched.length === count
+})())
 
 const actions = registrations.find((entry) => entry.options.name === 'conversation.chat.assistant-actions')
 check('registers the action row', actions !== undefined)

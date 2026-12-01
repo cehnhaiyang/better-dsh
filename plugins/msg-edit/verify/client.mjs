@@ -70,23 +70,52 @@ const unknown = [...requested].filter((key) => !reference.includes(key))
 check('every requested label is defined', unknown.length === 0, `unknown ${unknown.join(', ')}`)
 
 // 5. The overlay's derive logic, on Chat-shaped nodes.
+//
+// `derive` is mirrored here rather than imported: the bundle is a factory handed
+// to a browser loader, so these checks are paired with the source assertions at
+// the end, which fail if the mirror and the shipped code drift apart.
+const rewriteBlocks = (blocks, text) => {
+  if (!Array.isArray(blocks)) return undefined
+  const others = blocks.filter((block) => block?.kind !== 'text')
+  if (others.length === blocks.length) return undefined
+  return text === '' ? others : [{ kind: 'text', text }, ...others]
+}
+const rewriteHolder = (holder, decide) => {
+  if (holder === null || typeof holder !== 'object') return undefined
+  const text = decide(holder.finalNode?.messageId)
+  if (typeof text !== 'string') return undefined
+  const blocks = rewriteBlocks(holder.blocks, text)
+  if (blocks === undefined) return undefined
+  return {
+    ...holder,
+    blocks,
+    ...(holder.finalNode === undefined ? {} : { finalNode: { ...holder.finalNode, blocks } }),
+  }
+}
 const derive = (node, decide, active) => {
   if (!active) return node
-  const messageId = node?.data?.finalNode?.messageId
-  if (typeof messageId !== 'string') return node
-  const text = decide(messageId)
-  if (typeof text !== 'string') return node
-  const blocks = node.data.blocks
-  if (!Array.isArray(blocks)) return node
-  const others = blocks.filter((block) => block?.kind !== 'text')
-  if (others.length === blocks.length) return node
-  const next = text === '' ? others : [{ kind: 'text', text }, ...others]
-  return { ...node, data: { ...node.data, blocks: next, finalNode: { ...node.data.finalNode, blocks: next } } }
+  const data = node?.data
+  if (data === null || typeof data !== 'object') return node
+  if (data.closing !== null && typeof data.closing === 'object') {
+    const closing = rewriteHolder(data.closing, decide)
+    return closing === undefined ? node : { ...node, data: { ...data, closing } }
+  }
+  const rewritten = rewriteHolder(data, decide)
+  return rewritten === undefined ? node : { ...node, data: rewritten }
 }
 const plain = { key: 'a', data: { blocks: [{ kind: 'text', text: 'original' }], finalNode: { messageId: 'm1', blocks: [{ kind: 'text', text: 'original' }] } } }
 const withTool = { key: 'b', data: { blocks: [{ kind: 'text', text: 'before' }, { kind: 'tool-call', callId: 'x' }], finalNode: { messageId: 'm2', blocks: [{ kind: 'text', text: 'before' }, { kind: 'tool-call', callId: 'x' }] } } }
 const toolOnly = { key: 'c', data: { blocks: [{ kind: 'tool-call', callId: 'y' }], finalNode: { messageId: 'm3', blocks: [{ kind: 'tool-call', callId: 'y' }] } } }
-const decisions = new Map([['m1', 'replaced'], ['m2', 'text plus call'], ['m3', 'ignored']])
+const tail = {
+  key: 'tail',
+  data: {
+    closing: {
+      finalNode: { messageId: 'm4' },
+      blocks: [{ kind: 'text', text: 'original reply' }],
+    },
+  },
+}
+const decisions = new Map([['m1', 'replaced'], ['m2', 'text plus call'], ['m3', 'ignored'], ['m4', 'tail text']])
 const decide = (id) => decisions.get(id)
 
 check('edit replaces the visible text', derive(plain, decide, true).data.blocks[0].text === 'replaced')
@@ -98,6 +127,35 @@ check('edit keeps the tool call after the text', (() => {
 check('a tool-only message is left alone', derive(toolOnly, decide, true) === toolOnly)
 check('an untouched message is the same reference', derive({ key: 'd', data: { finalNode: { messageId: 'zz' }, blocks: [] } }, decide, true).key === 'd')
 check('nothing is rewritten when no decision exists', derive(plain, () => undefined, false) === plain)
+check('a message with no identity is left alone', derive({ key: 'e', data: { blocks: [{ kind: 'text', text: 'x' }] } }, decide, true)?.key === 'e')
+
+// The Turn footer carries the copy text; a decision that reaches only the step
+// row would leave "copy" with the recorded text.
+check('the footer copy text is rewritten', derive(tail, decide, true).data.closing.blocks[0].text === 'tail text')
+check('the footer final node is rewritten too', derive(tail, decide, true).data.closing.finalNode.blocks[0].text === 'tail text')
+check('the footer keeps its other fields', derive(tail, decide, true).data.closing.finalNode.messageId === 'm4')
+check('a footer decision keeps its non-text blocks', (() => {
+  const footer = {
+    key: 'tail',
+    data: { closing: { finalNode: { messageId: 'm5' }, blocks: [{ kind: 'text', text: 'a' }, { kind: 'tool-call', callId: 'k' }] } },
+  }
+  const rewritten = derive(footer, (id) => (id === 'm5' ? 'b' : undefined), true)
+  return rewritten.data.closing.blocks[1].kind === 'tool-call'
+})())
+check('an untouched footer is the same reference', derive(tail, () => undefined, true) === tail)
+
+// The mirror and the shipped code must agree; a silent drift here would make the
+// checks above pass against a bundle that no longer behaves that way.
+check('the overlay dispatches on the footer', source.includes('if (data.closing !== null && typeof data.closing === \'object\')'))
+check('one holder rewriter serves both shapes', source.includes('function rewriteHolder(holder, decide)'))
+check('both shapes go through it', (source.match(/rewriteHolder\(/g) ?? []).length === 3, String((source.match(/rewriteHolder\(/g) ?? []).length))
+
+// 5b. Decisions are loaded on arrival, not only on interaction.
+check('the client warms decisions for retained sessions', source.includes('function installRetainedLoader'))
+check('only retained rows are loaded', source.includes('function retainedIds') && source.includes('Object.keys(retainedBy).length > 0'))
+check('the retained set is loaded once', /signature = next/.test(source))
+check('the bootstrap waits for the sessions service', source.includes("ctx.inject(['sessions'], (child) =>") && source.includes("'msg-edit: decision bootstrap'"))
+check('the bootstrap is installed by apply', /installRetainedLoader\(ctx, reader\)/.test(source))
 
 // 6. The editable area replaces the message body in the document flow.
 check('the editor is inserted into the flow', source.includes('parent.insertBefore(host, row.nextSibling)'))

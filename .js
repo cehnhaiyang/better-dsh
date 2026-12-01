@@ -28,36 +28,28 @@
 //      - `inject-command.js`（/inject：把项目内文件的内容注入系统提示词，参数为相对项目
 //        根目录的路径，off 关闭。注入内容随每次模型调用装配，不进对话历史，因此不会被
 //        压缩折叠）
-//      - `idle-guard.js` 与 `idle-arm/`（闲置落盘警告）。idle-arm 是「宿主半边 + 客户端
-//        半边」双面插件，其客户端半边需要一个 package.json 才能被 dsh-client-modules
-//        定位（clientExportOf 读 exports["./client"]），因此必须是独立包目录：放在
-//        plugins/ 根的那一份 package.json 会让同级所有插件都被误认为声明了同一个 bundle。
-//      - `prompt-forge/`：提示词锻造双面插件。宿主半边注册 /forge 命令、forge_prompt
-//        工具与 /api/forge/* 路由；客户端半边在输入框右侧挂一个「改写」按钮与面板。
-//        三种强度共用一份内核：rewrite（只重述）/ augment（保守增量）/
-//        structure（七段结构化）。模型调用走 ctx.llm，不引入第二套凭据。
 //      - `msg-edit/`：会话内模型输出的原地编辑双面插件。宿主半边注册消息投影与
 //        /api/session.message 路由，客户端半边把回复行换成可编辑区域。它是唯一
 //        需要 link: 依赖的手写插件（宿主半边 import 了 @deepseek-ai/dsh-session，
-//        裸说明符只有落在 linked root 里才会被解析器接管），理由见第 4.9 节。
+//        裸说明符只有落在 linked root 里才会被解析器接管），理由见第 4.6 节。
 //      - `md-session-import/`：md 转录稿 → 新会话的双面插件。宿主半边只用 node: 内建，
-//        因此挂载方式与其它单行插件一致，不需要 link:，理由见第 4.10 节。
+//        因此挂载方式与其它单行插件一致，不需要 link:，理由见第 4.7 节。
 //      - `rewind/`：会话回退双面插件（把会话退到更早的消息，可选一并还原工作区文件）。
 //        原先是 npm 包 dsh-rewind-plugin（靠 dsh.bundle.patch 插进 bundle 层），现改为
 //        本地手写资源：宿主半边按上游模块边界拆成 lib/ 下六个 ESM 文件，客户端半边是
 //        单文件加载器交接格式。宿主半边 import 了 @deepseek-ai 裸说明符，因此与
-//        msg-edit 一样是 link: 依赖，理由见第 4.11 节。
+//        msg-edit 一样是 link: 依赖，理由见第 4.8 节。
 //      - `session-export-surface.js`：让「复制会话为 Markdown」只导出会话列表里真实
 //        存在的内容。上游导出走 `sessionQuery.readSession()` 拿完整原始日志，而
 //        `formatSessionMarkdown` 只认 `surfaceOp === 'append'`，于是回退（rewind）
 //        遮蔽掉的整段历史照样被复制出来。本插件在 `readSession` 上套一层壳，先把日志
 //        折叠成当前 surface 再交给原格式化器 —— 不改路由、不复制导出流水线，理由见
-//        文件头与第 4.12 节。
+//        文件头与第 4.9 节。
 //      - `strip-refusal-tail.js`：去掉模型输出尾部的固定拒答句（`Sorry, I can't
 //        respond to this question.`）。在 `ctx.llm` 的两条出口上做尾部缓冲过滤，
 //        因此落盘的 assistant/message、实时帧与后续历史都是去掉之后的文本。必须
 //        在流上做：assistant/message 的 surface 替换被日志格式禁止，消息一旦落盘
-//        就改不了，理由见第 4.13 节。
+//        就改不了，理由见第 4.10 节。
 //      - `~/.dsh/tools.js`：自定义工具集的唯一实现（js / delete / browser）。工具
 //        **不是**全局挂载的：预设用占位名 `better-dsh:tools` + `config: { tools: [...] }`
 //        声明自己要用哪几个，脚本在生成预设声明时把占位名改写成本机的 file:// 绝对
@@ -1234,8 +1226,8 @@ for (const dir of [PLUGINS_DIR, WEB_PROFILE_DIR]) {
 // 版本。脚本只做两件事：在这里声明它们的绝对路径，供第 4 节挂进 profile 补丁；
 // 以及挂载前校验契约（verifyHostPlugins / verifyClientBundle）。
 //
-// 双面插件（idle-arm / prompt-forge）必须是真正的包目录：dsh-client-modules 靠
-// package.json 的 exports["./client"] 定位客户端 bundle，而 nearestPackage 是从模块
+// 双面插件（msg-edit / md-session-import / rewind）必须是真正的包目录：dsh-client-modules
+// 靠 package.json 的 exports["./client"] 定位客户端 bundle，而 nearestPackage 是从模块
 // 路径向上找最近的 package.json，所以这份声明只能放在自己的子目录里，不能放到
 // plugins/ 根 —— 否则 plugins/ 下所有插件都会被误认为声明了同一个客户端 bundle。
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1245,24 +1237,21 @@ const hotreloadMeterPath = path.join(PLUGINS_DIR, 'preset-hotreload-and-meter.js
 const exploreCommandPath = path.join(PLUGINS_DIR, 'explore-command.js')
 const gitCommandPath = path.join(PLUGINS_DIR, 'git-command.js')
 const injectCommandPath = path.join(PLUGINS_DIR, 'inject-command.js')
-const idleGuardPath = path.join(PLUGINS_DIR, 'idle-guard.js')
 const sessionExportSurfacePath = path.join(PLUGINS_DIR, 'session-export-surface.js')
 const stripRefusalTailPath = path.join(PLUGINS_DIR, 'strip-refusal-tail.js')
-const IDLE_ARM_DIR = path.join(PLUGINS_DIR, 'idle-arm')
-const IDLE_ARM_HOST = path.join(IDLE_ARM_DIR, 'lib', 'index.js')
 
 /**
  * 校验单体宿主插件的存在与导出契约。
  *
  * 这些文件过去由本脚本生成，所以「文件在、能加载」是白送的；现在它们是与
- * prompt-forge / tools.js 同样的持久化手写资源，缺失或写坏时的表现是**静默**的：
+ * tools.js 同样的持久化手写资源，缺失或写坏时的表现是**静默**的：
  * profile 补丁照样指向一个不存在的 file:// 条目，fiber 停在未激活且不报错，命令与
  * 界面一起消失，而脚本打印部署成功。因此这里在挂载前逐条验到契约层面。
  * @returns {string[]} 问题列表（空数组表示全部通过）。
  */
 function verifyHostPlugins() {
   const problems = []
-  for (const file of [creativeWorkflowPath, reflectCommandPath, hotreloadMeterPath, exploreCommandPath, gitCommandPath, injectCommandPath, idleGuardPath, sessionExportSurfacePath, stripRefusalTailPath]) {
+  for (const file of [creativeWorkflowPath, reflectCommandPath, hotreloadMeterPath, exploreCommandPath, gitCommandPath, injectCommandPath, sessionExportSurfacePath, stripRefusalTailPath]) {
     if (!fs.existsSync(file)) {
       problems.push(`缺少 ${file}`)
       continue
@@ -1278,8 +1267,6 @@ function verifyHostPlugins() {
     if (typeof plugin?.apply !== 'function') problems.push(`${file} 没有导出 apply()`)
     if (typeof plugin?.name !== 'string' || plugin.name.length === 0) problems.push(`${file} 没有导出非空 name`)
   }
-  // idle-arm 的宿主半边是 ESM，只核对存在：它唯一的职责是让那个包目录成立。
-  if (!fs.existsSync(IDLE_ARM_HOST)) problems.push(`缺少 ${IDLE_ARM_HOST}（idle-arm 的宿主半边）`)
   return problems
 }
 
@@ -1292,26 +1279,14 @@ if (hostPluginProblems.length > 0) {
   console.log(`[plugins] 宿主插件就位: ${PLUGINS_DIR}`)
 }
 
-// prompt-forge 与 idle-arm 同样是「宿主半边 + 客户端半边」的双面插件，理由完全一致：
-// dsh-client-modules 靠 package.json 的 exports["./client"] 定位客户端 bundle，而
-// nearestPackage 是向上找最近的 package.json，所以声明只能放在自己的子目录里。
-//
-// 与其它插件不同，它是**手写资源**：lib/ 下五个模块（index / client / prompt /
-// forge-prompts / templates）全部在仓库里维护，脚本既不生成也不覆盖 —— 那些文件里的
-// 提示词与渲染规则是逐字校对过的，生成器覆写会把磁盘上的内容覆盖成模板里的版本。
-const PROMPT_FORGE_DIR = path.join(PLUGINS_DIR, 'prompt-forge')
-const PROMPT_FORGE_HOST = path.join(PROMPT_FORGE_DIR, 'lib', 'index.js')
-const PROMPT_FORGE_CLIENT = path.join(PROMPT_FORGE_DIR, 'lib', 'client.js')
-
-// msg-edit / md-session-import：两个在 plugins/ 下的双面插件。它们的入口就在包根
-// （index.js），不像 prompt-forge / idle-arm 那样放在 lib/ 下。
+// msg-edit / md-session-import：两个在 plugins/ 下的双面插件，入口就在包根（index.js）。
 const MSG_EDIT_DIR = path.join(PLUGINS_DIR, 'msg-edit')
 const MSG_EDIT_HOST = path.join(MSG_EDIT_DIR, 'index.js')
 const MD_IMPORT_DIR = path.join(PLUGINS_DIR, 'md-session-import')
 const MD_IMPORT_HOST = path.join(MD_IMPORT_DIR, 'index.js')
 
 // rewind：会话回退（把会话退到更早的消息，可选一并还原工作区文件）。
-// 入口在 lib/ 下，与 prompt-forge 同构；宿主半边 import 了 @deepseek-ai/dsh-llm、
+// 入口在 lib/ 下；宿主半边 import 了 @deepseek-ai/dsh-llm、
 // dsh-home-paths 与 schemastery，因此它和 msg-edit 一样必须是 link: 依赖。
 const REWIND_DIR = path.join(PLUGINS_DIR, 'rewind')
 const REWIND_HOST = path.join(REWIND_DIR, 'lib', 'index.js')
@@ -1369,50 +1344,6 @@ function verifyClientBundle(dir) {
     problems.push(`bundle 注册 id「${registered[1]}」与 package.json name「${name}」不一致（client-modules 会拒绝装配）`)
   }
   return problems
-}
-
-/** 校验 idle-arm 的双面声明（提交键旁的落盘拦截按钮）。 */
-const verifyIdleArmBundle = () => verifyClientBundle(IDLE_ARM_DIR)
-
-/**
- * 校验 prompt-forge 的双面声明与模块完整性。
- *
- * 与 idle-arm 同一套契约检查（复用 verifyClientBundle），额外多两条它独有的：
- *   · 宿主半边必须导出 apply / inject / name，且 inject 里带 tools 与 commands；
- *   · lib/ 下五个模块一个都不能少 —— 少一个的后果是 import 期 ERR_MODULE_NOT_FOUND，
- *     fiber 停在未激活且不报错（ESM 的失败不会冒泡到部署脚本）。
- * @returns {string[]} 问题列表（空数组表示全部通过）。
- */
-function verifyPromptForgeBundle() {
-  const problems = verifyClientBundle(PROMPT_FORGE_DIR)
-  for (const file of [PROMPT_FORGE_HOST, PROMPT_FORGE_CLIENT]) {
-    if (!fs.existsSync(file)) problems.push(`缺少 ${file}`)
-  }
-  for (const name of ['prompt.js', 'templates.js', 'forge-prompts.js']) {
-    const file = path.join(PROMPT_FORGE_DIR, 'lib', name)
-    if (!fs.existsSync(file)) problems.push(`缺少 ${file}（宿主半边 import 它，缺失会让整个插件静默不激活）`)
-  }
-  // 宿主半边的导出契约：ESM 下用文本匹配，避免在这里引入动态 import（顶层 await 会
-  // 把整个部署脚本变成异步模块，而它现在是同步 CommonJS）。
-  if (fs.existsSync(PROMPT_FORGE_HOST)) {
-    const host = fs.readFileSync(PROMPT_FORGE_HOST, 'utf8')
-    for (const symbol of ['export function apply', 'export const inject', 'export const name']) {
-      if (!host.includes(symbol)) problems.push(`${PROMPT_FORGE_HOST} 缺少 ${symbol}`)
-    }
-    if (!/'tools'/.test(host) || !/'commands'/.test(host)) {
-      problems.push(`${PROMPT_FORGE_HOST} 的 inject 必须同时包含 'tools' 与 'commands'`)
-    }
-  }
-  return problems
-}
-
-const promptForgeProblems = verifyPromptForgeBundle()
-if (promptForgeProblems.length > 0) {
-  for (const problem of promptForgeProblems) console.error(`  [prompt-forge] ${problem}`)
-  console.error('  [prompt-forge] 双面声明不完整：输入框右侧的改写按钮不会出现。请从仓库恢复 plugins/prompt-forge/。')
-  process.exitCode = 1
-} else {
-  console.log(`[plugins] prompt-forge 双面插件就位: ${PROMPT_FORGE_DIR}`)
 }
 
 /**
@@ -1495,7 +1426,7 @@ if (rewindProblems.length > 0) {
 /**
  * 校验 msg-edit / md-session-import 的双面声明。
  *
- * 与 idle-arm 同一套契约（复用 verifyClientBundle），额外只核对宿主半边在位：
+ * 与 rewind 同一套契约（复用 verifyClientBundle），额外只核对宿主半边在位：
  * 两个宿主半边都是 ESM，不在这个同步脚本里动态 import，缺失的后果同样是「界面
  * 静默少一块」，所以存在性也要验。
  * @param {string} dir - 包目录。
@@ -1566,15 +1497,6 @@ if (toolsBundle.problems.length > 0) {
   process.exitCode = 1
 } else {
   console.log(`[tools] 自定义工具集就位: ${TOOLS_FILE}（${toolsBundle.names.join(' / ')}，由各预设按需声明）`)
-}
-
-const idleArmProblems = verifyIdleArmBundle()
-if (idleArmProblems.length > 0) {
-  for (const problem of idleArmProblems) console.error(`  [idle-arm] ${problem}`)
-  console.error('  [idle-arm] 双面声明不完整：界面按钮不会出现（宿主端点 /idle-arm/arm 仍可用）。请从仓库恢复 plugins/idle-arm/。')
-  process.exitCode = 1
-} else {
-  console.log(`[plugins] idle-arm 双面插件就位: ${IDLE_ARM_DIR}`)
 }
 
 // 3. 自建预设迁移：把目录预设转成声明式预设
@@ -2042,9 +1964,6 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
   const absExplore = pathToFileURL(exploreCommandPath).href
   const absGitCommand = pathToFileURL(gitCommandPath).href
   const absInjectCommand = pathToFileURL(injectCommandPath).href
-  const absIdleGuard = pathToFileURL(idleGuardPath).href
-  const absIdleArm = pathToFileURL(IDLE_ARM_HOST).href
-  const absPromptForge = pathToFileURL(PROMPT_FORGE_HOST).href
   const absMsgEdit = pathToFileURL(MSG_EDIT_HOST).href
   const absMdImport = pathToFileURL(MD_IMPORT_HOST).href
   const absRewind = pathToFileURL(REWIND_HOST).href
@@ -2137,46 +2056,12 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
     patchContent = patchContent.replace(/name:\s*['"]?(\.\/plugins\/inject-command\.js|.*inject-command\.js)['"]?/, `name: ${absInjectCommand}`)
   }
 
-
-  // 4.6 挂载闲置落盘警告插件（全局规则，独立于任何 agent preset）
-  if (!patchContent.includes('idle-guard')) {
-    patchContent = spliceBeforeManaged(`- insert:\n    - id: idle-guard\n      name: ${absIdleGuard}`)
-  } else {
-    patchContent = patchContent.replace(/name:\s*['"]?(\.\/plugins\/idle-guard\.js|.*idle-guard\.js)['"]?/, `name: ${absIdleGuard}`)
-  }
-
-  // 4.7 挂载 idle-arm 双面插件（宿主半边空转；客户端半边提供提交键旁的按钮）。
-  //     name 用 file:// 指向宿主半边：client-modules 的 locatePkgJson 对 path-like
-  //     行名走 nearestPackage，会从该文件向上找到 idle-arm/package.json，从而拿到
-  //     exports["./client"]。因此行名不必等于包名，包目录位置也不受 node_modules 限制。
-  //     幂等判据用条目 id `idle-arm`（不能用包名：插入的是 file:// 路径，不含包名，
-  //     会导致每次运行都重复插入一条）。
-  if (!patchContent.includes('- id: idle-arm')) {
-    patchContent = spliceBeforeManaged(`- insert:\n    - id: idle-arm\n      name: ${absIdleArm}`)
-  } else {
-    patchContent = patchContent.replace(/(- id: idle-arm\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absIdleArm}`)
-  }
-
-  // 4.8 挂载 prompt-forge 双面插件（宿主半边注册工具/命令/路由；客户端半边提供
-  //     输入框右侧的「改写」按钮与面板）。
-  //     与 idle-arm 同一套理由：name 用 file:// 指向宿主半边，client-modules 的
-  //     locatePkgJson 对 path-like 行名走 nearestPackage，会从该文件向上找到
-  //     prompt-forge/package.json，从而拿到 exports["./client"]。因此行名不必等于
-  //     包名，包目录位置也不受 node_modules 限制。
-  //     幂等判据用条目 id `prompt-forge`（不能用包名：插入的是 file:// 路径，
-  //     不含包名，会导致每次运行都重复插入一条）。
-  if (!patchContent.includes('- id: prompt-forge')) {
-    patchContent = spliceBeforeManaged(`- insert:\n    - id: prompt-forge\n      name: ${absPromptForge}`)
-  } else {
-    patchContent = patchContent.replace(/(- id: prompt-forge\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absPromptForge}`)
-  }
-
-  // 4.9 挂载 msg-edit 双面插件（会话内模型输出的原地编辑）。
-  //     行名用 file:// 指向宿主半边，与 idle-arm / prompt-forge 同一套理由：locatePkgJson
-  //     对 path-like 行名走 nearestPackage，从 index.js 向上找到 msg-edit/package.json，
-  //     拿到 dsh.client 与 exports["./client"]。幂等判据用条目 id `msg-edit`。
+  // 4.6 挂载 msg-edit 双面插件（会话内模型输出的原地编辑）。
+  //     行名用 file:// 指向宿主半边：locatePkgJson 对 path-like 行名走 nearestPackage，
+  //     从 index.js 向上找到 msg-edit/package.json，拿到 dsh.client 与
+  //     exports["./client"]。幂等判据用条目 id `msg-edit`。
   //
-  //     与那两个不同的是，这个包**同时是 profile 的 link: 依赖**：宿主半边
+  //     这个包**同时是 profile 的 link: 依赖**：宿主半边
   //     `import '@deepseek-ai/dsh-session'`（appendPluginRecord / SessionSeq），而裸
   //     @deepseek-ai 说明符只对「profile 树内」或「linked root 内、且自身 package.json
   //     声明了该 peer」的模块做拦截（dsh-app-boot: findInterceptionLayer / routeLinked）。
@@ -2189,15 +2074,15 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
     patchContent = patchContent.replace(/(- id: msg-edit\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absMsgEdit}`)
   }
 
-  // 4.10 挂载 md-session-import 双面插件（md 转录稿 → 新会话）。
-  //      宿主半边只 import node:crypto，因此不需要 link:，就是最普通的一行 file:// 插件。
+  // 4.7 挂载 md-session-import 双面插件（md 转录稿 → 新会话）。
+  //     宿主半边只 import node:crypto，因此不需要 link:，就是最普通的一行 file:// 插件。
   if (!patchContent.includes('- id: md-session-import')) {
     patchContent = spliceBeforeManaged(`- insert:\n    - id: md-session-import\n      name: ${absMdImport}`)
   } else {
     patchContent = patchContent.replace(/(- id: md-session-import\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absMdImport}`)
   }
 
-  // 4.11 挂载 rewind 双面插件（会话回退：退到更早的消息，可选还原工作区文件）。
+  // 4.8 挂载 rewind 双面插件（会话回退：退到更早的消息，可选还原工作区文件）。
   //      原先它是 npm 包 dsh-rewind-plugin，靠 dsh.bundle.patch 把自己插进 bundle 层；
   //      现在改为本地手写插件，挂载方式与 msg-edit 完全一致：
   //        · 行名 file:// 指向 lib/index.js，locatePkgJson 对 path-like 行名走
@@ -2212,7 +2097,7 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
     patchContent = patchContent.replace(/(- id: rewind\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absRewind}`)
   }
 
-  // 4.12 挂载 session-export-surface（复制会话为 Markdown 只导出当前 surface）。
+  // 4.9 挂载 session-export-surface（复制会话为 Markdown 只导出当前 surface）。
   //      它不注册路由、不改前端，只在 sessionQuery.readSession 上套一层壳 ——
   //      /api/session.markdown 已被 dsh-session-log-export 注册成精确 Fetch 路由
   //      （重复注册会抛错），而 readSession 全仓只有它一个调用方，因此这是唯一
@@ -2223,7 +2108,7 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
     patchContent = patchContent.replace(/(- id: session-export-surface\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absSessionExportSurface}`)
   }
 
-  // 4.13 挂载 strip-refusal-tail（去掉模型输出尾部的固定拒答句）。
+  // 4.10 挂载 strip-refusal-tail（去掉模型输出尾部的固定拒答句）。
   //      不注册路由、不改前端，只在 ctx.llm 的两条出口上做尾部缓冲过滤：
   //      prepareCall() 返回的 preparedCall.stream（agent-loop 的正常路径）与
   //      llm.stream（无适配器绑定时的兜底）。幂等判据用条目 id `strip-refusal-tail`。

@@ -137,6 +137,26 @@ the one that got cut off. The edit stays honest in the only sense the design
 promises — the durable prefix is still in the log, untouched, and the decision
 is an appended record that disabling the plugin drops.
 
+## What an edit reaches
+
+An edit is one appended decision. Four readers consult it, and all four had to be
+told about it — each was shipped broken once:
+
+| Reader | How it sees the decision | Was broken because |
+|---|---|---|
+| Transcript row | the Chat builder is wrapped | — |
+| Copy button | the footer's `closing` blocks are rewritten too | the copy text lives in the `turn-tail` node, not the row that renders the prose |
+| Markdown export | `sessionQuery.readSession()` is wrapped | the export formats the raw log and consults no projection |
+| Next model request | the projection runs inside the Session's own surface fold — what `deriveMessages()` reads | never broken |
+
+The client-side readers are also *eager*: decisions are fetched as soon as this
+page retains a Session, not on interaction. Fetching lazily made a page refresh
+look like it undid the edit — the decision was still in the log, the page had
+simply never asked.
+
+The durable log is untouched by all four: the record is append-only and the
+decision is the source of truth for every reader here.
+
 ## Known limitations
 
 - **A step that settled no message has nothing to edit.** A call that failed
@@ -149,11 +169,13 @@ is an appended record that disabling the plugin drops.
 - **A later compaction wins.** If a compaction shadows an edited message, the
   record becomes inert. That is deliberate: a decision about history the model
   no longer sees must never make the Session unreadable.
-- **The client needs a rebuild to see a change made elsewhere.** The overlay
-  reads decisions on mount and after its own writes; a second tab's edit appears
-  on the next rebuild, not immediately.
-- **Trajectory and waterfall views are unaffected** — they read the durable
-  events, which still hold the original text.
+- **Decisions are loaded when this page holds the Session.** The client fetches
+  decisions for the Sessions it retains as soon as the retained set changes, so a
+  page load and a later session switch both pick them up. A change made in a
+  *second* tab still waits for this page's retained set to change or a rebuild —
+  a fetch storm on every list ping is not worth closing that hole.
+- **Trajectory, waterfall and request-inspection views are unaffected** — they
+  read the durable events, which still hold the original text.
 - **The original is always recoverable.** Disabling the plugin restores the
   original text everywhere, because nothing was rewritten.
 
@@ -190,18 +212,23 @@ node --check index.js && node --check client.js
 
 # The projection contract against the REAL session store: edit, supersession,
 # tool-call preservation, physical round-trip, the "plugin uninstalled" case,
-# the "unknown target" case, and that a delete record is rejected. 14 checks.
+# the "unknown target" case, a delete record being rejected, the Markdown export
+# carrying the replacement, and a projection registered after a Session exists
+# still reaching it. 28 checks.
 node --import ./verify/register-hook.mjs verify/projection.mjs
 
 # The client half's static contract: loader envelope, dictionary parity, every
-# requested label defined, the overlay's derive logic, that the editor is in flow
-# rather than floating, and that no trace of deletion remains. 59 checks.
+# requested label defined, the overlay's derive logic for BOTH node shapes that
+# carry prose, that decisions are loaded on arrival rather than on interaction,
+# that the editor is in flow rather than floating, and that no trace of deletion
+# remains. 73 checks.
 node verify/client.mjs
 
 # The two halves wired together with a stub loader and a stub context: does
-# apply() throw, does the pencil carry its Session, is an editor inserted beside
-# the row, does the row leave the layout, does cancelling restore it, and does a
-# second open leave exactly one editor. 21 checks.
+# apply() throw, does the pencil carry its Session, are decisions fetched for the
+# retained Session only (and re-fetched when the retained set changes), is an
+# editor inserted beside the row, does the row leave the layout, does cancelling
+# restore it, and does a second open leave exactly one editor. 25 checks.
 node verify/repro.mjs
 
 # The in-place editor's DOM logic, extracted from the shipped bundle and run
@@ -220,9 +247,7 @@ node --import ./verify/register-hook.mjs verify/end-to-end.mjs
 
 # The truncated-reply regression: a call that fails after streaming text settles
 # an interrupted message, which must be editable. Offline against the REAL
-# session store and route, then a live write that reverts itself. 19 checks plus
-# the live pair — skipped with a note while the running Host still runs the
-# `index.js` it loaded at start.
+# session store and route, then a live write that reverts itself. 21 checks.
 node --import ./verify/register-hook.mjs verify/interrupted.mjs
 
 # The served client chunk equals the local file. Needs the running server.
@@ -234,26 +259,47 @@ bare `@deepseek-ai/*` imports through the profile's peer-dependency layer, which
 plain `node` has no part in. It redirects exactly the declared peers onto the
 installed Harness, so the suites exercise the real packages.
 
+`verify/log-file.mjs` owns the one thing a suite must get right when it writes a
+probe record into a **real** Session and then removes it again: the log is a
+container of concatenated zstd frames, and a frame is not a unit of ownership —
+the Host batches whatever it has buffered into one frame, so a probe record can
+share a frame with events the Host appended around it. An earlier version of these
+suites dropped whole frames, which deleted real history from a real Session and
+left the log dense up to the hole and off by one after it: unloadable. Trimming is
+now by line, and only when the records to drop form a contiguous tail; anything
+else leaves the file untouched and reports a skip. Two inert ignorable records in
+a log are a blemish, a seq gap is a broken Session.
+
 ### What each suite proves
 
 - **projection.mjs** — an edit keeps the message identity and rewrites only the
   prose; a second edit supersedes the first; a tool call survives and its result
   is untouched; a physical round-trip preserves the decision; a log with records
   still restores when the plugin is absent; an unknown target is inert; a delete
-  record is refused.
+  record is refused. Then the two readers that used to disagree with the
+  transcript: the Markdown export returns the replacement for an edited log and
+  the caller's own snapshot object for an unedited one, and a projection
+  registered *after* its Session was created still reaches that Session's derived
+  history — which is what the agent loop sends.
 - **client.mjs** — the loader envelope and slot ids; all eight dictionaries have
   identical key sets; every label the code requests exists; the overlay rewrites
   an edited row's text, leaves a tool-only row alone, and preserves the tool
-  call; the edited row leaves the layout and is restored afterwards; nothing
+  call; the Turn footer's `closing` blocks — the copy text — are rewritten too,
+  and the two node shapes go through one rewriter so they cannot disagree;
+  decisions are fetched for retained Sessions on arrival and not on every list
+  ping; the edited row leaves the layout and is restored afterwards; nothing
   about deletion remains in either half.
 - **repro.mjs** — the plugin loads and exports an API; `apply()` does not throw;
   the action row is the only slot registered; the pencil carries its Session and
-  can reach the Chat snapshot; a click inserts an editor beside the row and takes
-  the row out of layout; the draft starts from the source text; the editor has no
-  `position` and no viewport offset; cancelling restores the row and removes the
-  editor; opening twice leaves exactly one editor; an unaddressable reply reports
-  instead of opening. It also asserts the loader produced an API, because a
-  loader that never ran would make every later assertion pass vacuously.
+  can reach the Chat snapshot; decisions are loaded for the retained Session and
+  never for an unretained one, and a change to the retained set loads again while
+  a change to a retained row's own fields does not; a click inserts an editor
+  beside the row and takes the row out of layout; the draft starts from the source
+  text; the editor has no `position` and no viewport offset; cancelling restores
+  the row and removes the editor; opening twice leaves exactly one editor; an
+  unaddressable reply reports instead of opening. It also asserts the loader
+  produced an API, because a loader that never ran would make every later
+  assertion pass vacuously.
 - **inline.mjs** — the first regression: walking up from the pencil reaches the
   Turn footer, which is not the row holding the text. The second: the editor is
   in document flow, so it has no position and no viewport rect, and it is
@@ -271,7 +317,7 @@ installed Harness, so the suites exercise the real packages.
 - **end-to-end.mjs** — a real edit is accepted, read back, and folded into
   derived history; the identity survives; the durable log still holds the
   original; without the projection the original returns; the probe records are
-  removed and the log still restores strictly.
+  removed when they form a tail, and the log still restores strictly either way.
 - **interrupted.mjs** — the regression this plugin shipped with: a reply settled
   with `interrupted: true` (a call that failed after streaming text) is accepted
   and rewritten, keeps its identity, keeps its tool calls, and leaves the durable
@@ -280,6 +326,7 @@ installed Harness, so the suites exercise the real packages.
   round-trip keeps the decision and the no-projection fold returns the prefix.
   Then the same edit is sent to the running server through the real signed
   browser-session cookie, read back, reverted, and its records removed so the log
-  still restores strictly.
+  still restores strictly — through `log-file.mjs`, which refuses to trim anything
+  that would renumber a surviving event.
 - **client-graph.mjs** — the running Host serves this plugin's client chunk
   byte-for-byte, with only its own source-map reference appended.

@@ -3,7 +3,7 @@
  *
  * Clicking the pencil replaces the reply's rendered body with an editable area
  * **in the document flow**. The editor is inserted in the same column, in the
- * same place, at the same width as the row it replaces 鈥?nothing floats, nothing
+ * same place, at the same width as the row it replaces — nothing floats, nothing
  * is positioned against the viewport, and it cannot leave the screen. The
  * replaced row is hidden with `display: none` so the editor takes its space, and
  * is restored on cancel, on save, and on unload.
@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
 			},
 			/**
 			 * The editable body: borderless, matched to the reply, and sized by its own
-			 * content. No fixed height and no `overflow` clipping 鈥?the element grows
+			 * content. No fixed height and no `overflow` clipping — the element grows
 			 * with the text, so every line stays visible.
 			 */
 			area: {
@@ -148,7 +148,6 @@ window.__ModuleLoader__.load({
 		}
 		//#endregion
 
-		//#region dictionaries
 		//#region dictionaries
 		/** Locale dictionaries; `zh` is also the fallback for a key a locale omits. */
 		const zh = {
@@ -282,9 +281,6 @@ window.__ModuleLoader__.load({
 		//#endregion
 
 		//#region decisions
-		/** The empty decision set. */
-		const EMPTY_DECISIONS = Object.freeze({ revision: 0, edited: {} })
-
 		/**
 		 * Read Session decisions from the Host and notify the transcript overlay.
 		 *
@@ -378,10 +374,58 @@ window.__ModuleLoader__.load({
 
 		//#region transcript overlay
 		/**
+		 * Build the replacement block list for one reply, or undefined when there is
+		 * nothing to rewrite.
+		 *
+		 * A block list with no text block (a tool-only step) keeps whatever it
+		 * recorded: an edit only ever owns the prose.
+		 * @param blocks - the Chat view's block list.
+		 * @param text - the replacement prose.
+		 * @returns the rewritten blocks, or undefined when nothing can be rewritten.
+		 */
+		function rewriteBlocks(blocks, text) {
+			if (!Array.isArray(blocks)) return undefined
+			const others = blocks.filter((block) => block?.kind !== 'text')
+			if (others.length === blocks.length) return undefined
+			return text === '' ? others : [{ kind: 'text', text }, ...others]
+		}
+
+		/**
+		 * Rewrite one block holder under the current decisions.
+		 *
+		 * Both shapes that carry a reply's prose are `{ blocks, finalNode? }`: the
+		 * `assistant-step` node itself, and the `turn-tail` node's `closing`. They
+		 * are rewritten by one function so the two can never disagree.
+		 * @param holder - the block holder.
+		 * @param decide - message identity to its replacement text.
+		 * @returns a rewritten holder, or undefined when it is untouched.
+		 */
+		function rewriteHolder(holder, decide) {
+			if (holder === null || typeof holder !== 'object') return undefined
+			const text = decide(holder.finalNode?.messageId)
+			if (typeof text !== 'string') return undefined
+			const blocks = rewriteBlocks(holder.blocks, text)
+			if (blocks === undefined) return undefined
+			return {
+				...holder,
+				blocks,
+				// The Chat view reads the blocks through `finalNode` in some renderers
+				// and through the holder's own `blocks` in others; both must move.
+				...(holder.finalNode === undefined ? {} : { finalNode: { ...holder.finalNode, blocks } })
+			}
+		}
+
+		/**
 		 * Wrap the registered Chat builder so an edited reply reaches it as content.
 		 *
-		 * Only `data.blocks` is rewritten, and only for the rows that carry the
-		 * edited identity, so every renderer keeps working exactly as before.
+		 * Two node shapes carry a reply's prose, and both must be rewritten or the
+		 * transcript tells two different stories:
+		 *
+		 * - `assistant-step` — the row that renders the text;
+		 * - `turn-tail` — the Turn footer, whose `closing` blocks are what the copy
+		 *   button reads (`assistantText(closing.blocks)`). The footer is a separate
+		 *   Chat node from the step row, so rewriting only the row left "copy" with
+		 *   the recorded text — the edit looked applied and copied unapplied.
 		 */
 		var DecisionBuilder = class {
 			constructor(inner, reader) {
@@ -396,23 +440,15 @@ window.__ModuleLoader__.load({
 			/** Rewrite one node under the current decisions. */
 			derive(node) {
 				if (!this.reader.active) return node
-				const messageId = node?.data?.finalNode?.messageId
-				if (typeof messageId !== 'string') return node
-				const text = this.reader.decide(messageId)
-				if (typeof text !== 'string') return node
-				const blocks = node.data.blocks
-				if (!Array.isArray(blocks)) return node
-				const others = blocks.filter((block) => block?.kind !== 'text')
-				if (others.length === blocks.length) return node
-				const next = text === '' ? others : [{ kind: 'text', text }, ...others]
-				return {
-					...node,
-					data: {
-						...node.data,
-						blocks: next,
-						finalNode: { ...node.data.finalNode, blocks: next }
-					}
+				const data = node?.data
+				if (data === null || typeof data !== 'object') return node
+				const decide = (messageId) => this.reader.decide(messageId)
+				if (data.closing !== null && typeof data.closing === 'object') {
+					const closing = rewriteHolder(data.closing, decide)
+					return closing === undefined ? node : { ...node, data: { ...data, closing } }
 				}
+				const rewritten = rewriteHolder(data, decide)
+				return rewritten === undefined ? node : { ...node, data: rewritten }
 			}
 
 			replace(input) {
@@ -490,7 +526,10 @@ window.__ModuleLoader__.load({
 				unsubscribe = undefined
 			}
 			ensure()
-			const offReader = reader.subscribe(() => rebuildOpen(ui))
+			// The reader reports which Session changed, so only that transcript is
+			// re-materialized; a decision landing for one Session must not rebuild
+			// every other open one.
+			const offReader = reader.subscribe((sessionId) => rebuildOpen(ui, sessionId))
 			return () => {
 				offReader()
 				unsubscribe?.()
@@ -502,11 +541,20 @@ window.__ModuleLoader__.load({
 			}
 		}
 
-		function rebuildOpen(ui) {
+		/**
+		 * Re-materialize the open transcripts, so a freshly loaded decision reaches
+		 * the builders it affects.
+		 * @param ui - the `uiConversation` service.
+		 * @param onlySessionId - rebuild just this Session; every open one otherwise.
+		 */
+		function rebuildOpen(ui, onlySessionId) {
 			let ids = []
 			try {
-				const snapshot = ui?.sessions?.list?.getSnapshot?.()
-				ids = [...(snapshot?.ids ?? []), ...Object.keys(snapshot?.byId ?? {})]
+				if (typeof onlySessionId === 'string' && onlySessionId !== '') ids = [onlySessionId]
+				else {
+					const snapshot = ui?.sessions?.list?.getSnapshot?.()
+					ids = [...(snapshot?.ids ?? []), ...Object.keys(snapshot?.byId ?? {})]
+				}
 			} catch {
 				return
 			}
@@ -518,6 +566,71 @@ window.__ModuleLoader__.load({
 				}
 			}
 		}
+
+		/**
+		 * Load decisions for the Sessions this page holds.
+		 *
+		 * The overlay only knows what {@link DecisionReader} has fetched, and the
+		 * reader used to fetch on interaction alone — opening the editor, and after
+		 * a save. So the first paint after a page load showed the recorded text, and
+		 * the edit looked undone by the refresh: it was still in the log, the page
+		 * had simply never asked. Watching the Session list closes that hole — a
+		 * Session loads its decisions as soon as this client retains it, before a
+		 * human can look at it.
+		 *
+		 * Only *retained* rows are fetched. The catalog holds every Session on the
+		 * Host, and one GET per Session would be a request storm for rows that are
+		 * not even on screen; `retainedBy` is exactly "this client holds a live
+		 * generation of it", so the fetch set is the open set.
+		 *
+		 * @param ctx - plugin context.
+		 * @param reader - the decision reader to warm.
+		 */
+		function installRetainedLoader(ctx, reader) {
+			if (typeof ctx.inject !== 'function') return
+			ctx.inject(['sessions'], (child) => {
+				child.effect(() => {
+					const sessions = child.get('sessions')
+					if (sessions?.list === undefined) return undefined
+					/** Last fetched retained set; a load is only owed when it changes. */
+					let signature
+					const load = () => {
+						let snapshot
+						try {
+							snapshot = sessions.list.getSnapshot()
+						} catch {
+							return
+						}
+						const ids = retainedIds(snapshot)
+						// Every list ping (a running-state change, an activity stamp)
+						// would otherwise re-fetch each retained Session.
+						const next = ids.join('\n')
+						if (next === signature) return
+						signature = next
+						for (const id of ids) void reader.reload(id)
+					}
+					const unsubscribe = sessions.list.subscribe?.(load)
+					load()
+					return () => unsubscribe?.()
+				}, 'msg-edit: decision bootstrap')
+			})
+		}
+
+		/**
+		 * Ids of the Session-list rows this client holds a live generation for.
+		 * @param snapshot - the `sessions.list` snapshot.
+		 * @returns Session ids worth fetching decisions for.
+		 */
+		function retainedIds(snapshot) {
+			const byId = snapshot?.byId
+			if (byId === null || typeof byId !== 'object') return []
+			const ids = []
+			for (const [id, row] of Object.entries(byId)) {
+				const retainedBy = row?.retainedBy
+				if (retainedBy !== null && typeof retainedBy === 'object' && Object.keys(retainedBy).length > 0) ids.push(id)
+			}
+			return ids
+		}
 		//#endregion
 
 		//#region locating a reply
@@ -527,7 +640,7 @@ window.__ModuleLoader__.load({
 		 * The reply's action row is NOT inside the reply's own row: the Chat view
 		 * renders the actions in the Turn's footer (`turn-tail`) while the text
 		 * lives in an `assistant-step` row. Walking up from the clicked button
-		 * therefore reaches the footer, never the text 鈥?which is why every click
+		 * therefore reaches the footer, never the text — which is why every click
 		 * once reported "not editable". The node is looked up by identity instead.
 		 *
 		 * @param ui - the `uiConversation` service.
@@ -696,8 +809,8 @@ window.__ModuleLoader__.load({
 			 *
 			 * A `contenteditable` element is used rather than a `textarea` on purpose.
 			 * A textarea has no intrinsic height: it must be measured and pinned with
-			 * `scrollHeight`, and any mistake there 鈥?reading it before layout, or
-			 * clipping the overflow 鈥?leaves only the last few lines visible. A
+			 * `scrollHeight`, and any mistake there — reading it before layout, or
+			 * clipping the overflow — leaves only the last few lines visible. A
 			 * contenteditable block grows with its content by itself, so the whole
 			 * reply is always on screen and no sizing code can get it wrong.
 			 *
@@ -925,6 +1038,7 @@ window.__ModuleLoader__.load({
 			const editor = new MessageEditController(reader, fallback)
 			ctx.effect(() => () => editor.dispose(), 'msg-edit: editor')
 
+			installRetainedLoader(ctx, reader)
 			installOverlay(ctx, reader)
 
 			ctx.slots.inject(ACTIONS_SLOT, () => ctx.slots.register({

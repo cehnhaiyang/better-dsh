@@ -1,10 +1,10 @@
 // End-to-end: record a real edit through the running server, then prove the
 // model-visible history changed by folding the Session's own log with the
 // installed projection. The edit is reverted and its record removed at the end.
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { createHash, createHmac } from 'node:crypto'
 import { join } from 'node:path'
-import { zstdDecompressSync } from 'node:zlib'
+import { readFrames, removeTailRecords } from './log-file.mjs'
 
 const BASE = 'http://127.0.0.1:3080'
 const SESSIONS = 'C:/Users/q1505/.dsh/sessions'
@@ -16,6 +16,7 @@ const host = await import('file:///C:/Users/q1505/.dsh/plugins/msg-edit/index.js
 
 let passed = 0
 const failures = []
+const skipped = []
 const check = (label, condition, detail = '') => {
   if (condition) { passed += 1; return }
   failures.push(`${label}${detail === '' ? '' : ` — ${detail}`}`)
@@ -37,28 +38,14 @@ const call = async (path, init = {}) => {
   return { status: response.status, json }
 }
 
-/** Decode one Session's physical log into rows, keeping frame boundaries. */
-function readFrames(project, id) {
-  const file = join(SESSIONS, project, id, 'session.v4.jsonl.zstd')
-  const buffer = readFileSync(file)
-  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
-  const starts = []
-  let at = -1
-  while ((at = buffer.indexOf(magic, at + 1)) !== -1) starts.push(at)
-  const frames = []
-  for (let i = 0; i < starts.length; i += 1) {
-    const from = starts[i]
-    const to = i + 1 < starts.length ? starts[i + 1] : buffer.length
-    let text
-    try { text = zstdDecompressSync(buffer.subarray(from, to)).toString('utf8') } catch { continue }
-    frames.push({ from, to, lines: text.split('\n').filter((line) => line !== '') })
-  }
-  return { file, buffer, frames }
+/** One Session's physical log path. */
+function logPath(project, id) {
+  return join(SESSIONS, project, id, 'session.v4.jsonl.zstd')
 }
 
 /** Fold a Session's physical log into current model-visible messages. */
 function derivedMessages(project, id, projection) {
-  const { frames } = readFrames(project, id)
+  const { frames } = readFrames(logPath(project, id))
   const rows = frames.flatMap((frame) => frame.lines).map((line) => JSON.parse(line))
   const restore = sessionFormatCatalog.createRestore(rows[0], { recovery: 'recoverable', validation: 'current' })
   for (const row of rows.slice(1)) restore.decodeRow(row)
@@ -171,18 +158,17 @@ const marker = `MSG-EDIT-PROBE ${Date.now()}`
   check('revert is accepted', revert.status === 200, `status ${revert.status}`)
 }
 
-// 7. Remove this suite's own records, restoring the log exactly.
+// 7. Remove this suite's own records, if that cannot renumber a surviving event.
 {
-  const { file, frames } = readFrames(target.project, target.sessionId)
-  const keep = frames.filter((frame) => !frame.lines.some((line) => JSON.parse(line).type === host.RECORD_TYPE))
-  const removed = frames.length - keep.length
-  if (removed > 0) {
-    writeFileSync(file, Buffer.concat(keep.map((frame) => readFileSync(file).subarray(frame.from, frame.to))))
-  }
-  const after = readFrames(target.project, target.sessionId)
-  const rows = after.frames.flatMap((frame) => frame.lines).map((line) => JSON.parse(line))
+  const file = logPath(target.project, target.sessionId)
+  const cleanup = removeTailRecords(file, host.RECORD_TYPE)
+  const rows = readFrames(file).frames.flatMap((frame) => frame.lines).map((line) => JSON.parse(line))
   const events = rows.slice(1)
-  check('probe records are removed', events.filter((row) => row.type === host.RECORD_TYPE).length === 0, `removed ${removed} frames`)
+  if (cleanup.reason === undefined) {
+    check('probe records are removed', events.filter((row) => row.type === host.RECORD_TYPE).length === 0, `removed ${cleanup.removed}`)
+  } else {
+    skipped.push(`probe cleanup — ${cleanup.reason}`)
+  }
   check('the log is still dense', events.every((row, index) => row.seq === index))
   let restored = true
   try {
@@ -196,7 +182,8 @@ const marker = `MSG-EDIT-PROBE ${Date.now()}`
   check('the cleaned log restores strictly', restored)
 }
 
-console.log(`\n${passed} checks passed, ${failures.length} failed`)
+console.log(`\n${passed} checks passed, ${failures.length} failed${skipped.length === 0 ? '' : `, ${skipped.length} skipped`}`)
 for (const failure of failures) console.log(`FAIL  ${failure}`)
+for (const skip of skipped) console.log(`SKIP  ${skip}`)
 console.log(`\ntarget: session ${target.sessionId} / message ${target.messageId}`)
 process.exitCode = failures.length === 0 ? 0 : 1
