@@ -43,8 +43,11 @@
 // 推上去」。因此先 `rev-parse --show-toplevel`：根不等于 cwd 就拒绝，并告诉用户根在
 // 哪里。cwd 本身就是根，或压根不是仓库，才继续。
 //
-// 远端已有提交时 push 会被拒（non-fast-forward）——这是整条流程里唯一需要用户判断的
-// 岔路：合并还是覆盖。本命令不做选择，只把两条路连同命令原文写在正文里。
+// 远端已有提交时 push 会被拒（non-fast-forward）。这不是需要用户判断的岔路：命令的
+// 目标就是「把这个工作区推上去」，所以它自己收尾——fetch → 合并远端历史 → 重推（见
+// reconcileRejectedPush）。真有冲突时再用「冲突以本地为准」（-X ours）合并一次：远端
+// 的提交仍留在历史里可回溯，工作区内容仍是用户的。只有合并本身也失败，才把 git 的
+// 原话报出来。
 //
 // 为什么提交是两步而不是一步 `git commit -a`：`-a` 只覆盖【已跟踪】文件的改动，新建
 // 的文件不在其中，而「提交所有更改」必须包含它们。因此先 `add -A` 暂存全部改动
@@ -322,10 +325,66 @@ async function runInitPush(root, spec) {
 
   const push = await step(GIT_PUSH_ARGS)
   if (isFailure(push)) {
-    const outcome = PUSH_REJECTED.test(textOf(push)) ? 'rejected' : 'failed'
-    return { runs, outcome, at: 'push', fresh, nothingToCommit, remoteReplaced }
+    if (!PUSH_REJECTED.test(textOf(push))) {
+      return { runs, outcome: 'failed', at: 'push', fresh, nothingToCommit, remoteReplaced }
+    }
+    // 远端有本地没有的提交：命令自己合并后重推，不把选择留给用户。
+    const reconciled = await reconcileRejectedPush(root, step)
+    return {
+      runs,
+      outcome: reconciled.outcome,
+      at: reconciled.at,
+      fresh,
+      nothingToCommit,
+      remoteReplaced,
+      reconciled: reconciled.how,
+    }
   }
   return { runs, outcome: 'pushed', fresh, nothingToCommit, remoteReplaced }
+}
+
+/**
+ * 推送被拒后的收尾：fetch → 合并远端历史 → 重推。
+ *
+ * 为什么是合并而不是 force：远端那些提交（建仓库时勾的 README / 许可证）本身是用户的
+ * 东西，强推会把它从历史里抹掉。合并两边的历史后重推，远端内容仍在、本地内容也在。
+ *
+ * 为什么 fetch 写成 `origin HEAD` 而不是裸 `origin`：裸 fetch 只是更新
+ * refs/remotes/origin/*，并不会给 FETCH_HEAD 落一个可合并的源；`merge FETCH_HEAD`
+ * 于是被判成「Already up to date」，重推继续被拒。带上 HEAD 才是「把远端当前分支取到
+ * FETCH_HEAD」，也正是这条命令要合并的那个分支。
+ *
+ * 合并策略分两级，都是自动的：
+ *   · 先 `--allow-unrelated-histories --no-edit`（两个仓库可能毫无共同祖先）；
+ *   · 若因内容冲突失败，再 `--abort` 后用 `-X ours` 重来一次——冲突以本地为准，
+ *     远端提交保留在历史里。这与本命令 `remote set-url` 的口径一致：用户明确给了目标
+ *     地址，工作区内容就是意图，覆盖同名冲突是预期而不是意外。
+ * 只有两步合并都失败才报失败，并把 git 的原话留在正文里。
+ *
+ * @param {string} root - 会话工作区根目录。
+ * @param {(args: string[]) => Promise<object>} step - 执行并记录一条命令。
+ * @returns {Promise<{outcome: string, at: string, how?: string}>} 收尾结果。
+ */
+async function reconcileRejectedPush(root, step) {
+  const fetch = await step(['fetch', 'origin', 'HEAD'])
+  if (isFailure(fetch)) return { outcome: 'failed', at: 'fetch' }
+
+  const mergeArgs = ['merge', '--allow-unrelated-histories', '--no-edit']
+  const merge = await step([...mergeArgs, 'FETCH_HEAD'])
+  if (!isFailure(merge)) {
+    const retry = await step(GIT_PUSH_ARGS)
+    return isFailure(retry) ? { outcome: 'failed', at: 'push' } : { outcome: 'pushed', how: 'merged' }
+  }
+
+  // 内容冲突：退回合并前状态，再用「冲突以本地为准」合并一次。
+  await step(['merge', '--abort'])
+  const ours = await step([...mergeArgs, '-X', 'ours', 'FETCH_HEAD'])
+  if (isFailure(ours)) {
+    await step(['merge', '--abort'])
+    return { outcome: 'failed', at: 'merge' }
+  }
+  const retry = await step(GIT_PUSH_ARGS)
+  return isFailure(retry) ? { outcome: 'failed', at: 'push' } : { outcome: 'pushed', how: 'merged-ours' }
 }
 
 /** 单条命令的正文：stdout，非空 stderr 追加在其后。 */
@@ -376,19 +435,20 @@ function initPushNotes(flow, spec) {
   const label = `${spec.owner}/${spec.repo}`
   if (flow.remoteReplaced === true) {
     notes.push(`origin 原本指向别的地址，已改为 ${spec.remoteUrl}。`)
-  }  if (flow.nothingToCommit === true) {
+  }
+  if (flow.nothingToCommit === true) {
     notes.push('工作区没有可提交的改动，已直接推送仓库里已有的提交。')
   }
   if (flow.outcome === 'pushed') {
+    if (flow.reconciled === 'merged') {
+      notes.push(`远端 ${label} 原本有本地没有的提交，已合并两边的历史后推送成功。`)
+    } else if (flow.reconciled === 'merged-ours') {
+      notes.push(`远端 ${label} 原本有本地没有的提交，已合并历史后推送成功；内容冲突处一律以本地为准。`)
+    }
     notes.push(`已推送到 ${label}（${spec.remoteUrl}）。`)
   }
-  if (flow.outcome === 'rejected') {
-    notes.push([
-      `远端 ${label} 已经有本地没有的提交（多半是建仓库时勾了 README / 许可证），git 拒绝了这次推送。`,
-      '二选一：',
-      '  · 合并远端历史后重推：git pull --allow-unrelated-histories origin HEAD，然后 /git p',
-      '  · 用本地覆盖远端：git push -u --force origin HEAD',
-    ].join('\n'))
+  if (flow.outcome === 'failed') {
+    notes.push(`在 ${flow.at} 这一步失败，git 的输出见上。`)
   }
   if (flow.outcome === 'not-root') {
     notes.push([
