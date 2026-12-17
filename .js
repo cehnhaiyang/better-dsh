@@ -35,10 +35,8 @@
 //      - `md-session-import/`：md 转录稿 → 新会话的双面插件。宿主半边只用 node: 内建，
 //        因此挂载方式与其它单行插件一致，不需要 link:，理由见第 4.7 节。
 //      - `rewind/`：会话回退双面插件（把会话退到更早的消息，可选一并还原工作区文件）。
-//        原先是 npm 包 dsh-rewind-plugin（靠 dsh.bundle.patch 插进 bundle 层），现改为
-//        本地手写资源：宿主半边按上游模块边界拆成 lib/ 下六个 ESM 文件，客户端半边是
-//        单文件加载器交接格式。宿主半边 import 了 @deepseek-ai 裸说明符，因此与
-//        msg-edit 一样是 link: 依赖，理由见第 4.8 节。
+//        本地资源：宿主半边 lib/index.js、客户端半边 lib/client.js，均为单文件。宿主半边
+//        import 了 @deepseek-ai 裸说明符，因此与 msg-edit 一样是 link: 依赖，理由见第 4.8 节。
 //      - `session-export-surface.js`：让「复制会话为 Markdown」只导出会话列表里真实
 //        存在的内容。上游导出走 `sessionQuery.readSession()` 拿完整原始日志，而
 //        `formatSessionMarkdown` 只认 `surfaceOp === 'append'`，于是回退（rewind）
@@ -1286,14 +1284,11 @@ const MD_IMPORT_DIR = path.join(PLUGINS_DIR, 'md-session-import')
 const MD_IMPORT_HOST = path.join(MD_IMPORT_DIR, 'index.js')
 
 // rewind：会话回退（把会话退到更早的消息，可选一并还原工作区文件）。
-// 入口在 lib/ 下；宿主半边 import 了 @deepseek-ai/dsh-llm、
-// dsh-home-paths 与 schemastery，因此它和 msg-edit 一样必须是 link: 依赖。
+// 入口在 lib/ 下；宿主半边 import 了 @deepseek-ai/dsh-llm、dsh-home-paths、
+// dsh-session 与 schemastery，因此它和 msg-edit 一样必须是 link: 依赖。
 const REWIND_DIR = path.join(PLUGINS_DIR, 'rewind')
 const REWIND_HOST = path.join(REWIND_DIR, 'lib', 'index.js')
 const REWIND_CLIENT = path.join(REWIND_DIR, 'lib', 'client.js')
-// 宿主半边拆成了多个 ESM 模块，任何一个缺失都是 import 期 ERR_MODULE_NOT_FOUND：
-// fiber 停在未激活且不报错，整个回退功能静默消失。
-const REWIND_MODULES = ['locales.js', 'marker.js', 'rewind.js', 'snapshot.js', 'snapshot-cleanup.js']
 const PROFILE_PKG_FILE = path.join(WEB_PROFILE_DIR, 'package.json')
 
 /**
@@ -1347,10 +1342,9 @@ function verifyClientBundle(dir) {
 }
 
 /**
- * 校验 rewind 的双面声明、宿主模块完整性与 link: 依赖。
+ * 校验 rewind 的双面声明、宿主入口与 link: 依赖。
  *
- * 比 msg-edit 多验两件事，因为 rewind 的宿主半边**真的会用到**那几个裸说明符：
- *   · lib/ 下六个模块一个都不能少（宿主 index.js import 其余五个）；
+ * 比 msg-edit 多验一件事，因为 rewind 的宿主半边**真的会用到**那几个裸说明符：
  *   · profile 里必须有 `dsh-rewind: link:<插件目录>` 且 node_modules 里有对应的
  *     junction —— 裸 @deepseek-ai 说明符只对「linked root 内、且自身 package.json
  *     声明了该 peer」的模块做拦截（dsh-app-boot: findInterceptionLayer / routeLinked）。
@@ -1361,10 +1355,6 @@ function verifyRewindBundle() {
   const problems = verifyClientBundle(REWIND_DIR)
   if (!fs.existsSync(REWIND_HOST)) problems.push(`缺少 ${REWIND_HOST}（rewind 的宿主半边）`)
   if (!fs.existsSync(REWIND_CLIENT)) problems.push(`缺少 ${REWIND_CLIENT}（rewind 的客户端半边）`)
-  for (const name of REWIND_MODULES) {
-    const file = path.join(REWIND_DIR, 'lib', name)
-    if (!fs.existsSync(file)) problems.push(`缺少 ${file}（宿主半边 import 它，缺失会让整个插件静默不激活）`)
-  }
   if (fs.existsSync(REWIND_HOST)) {
     const host = fs.readFileSync(REWIND_HOST, 'utf8')
     for (const symbol of ['apply', 'inject', 'name']) {
