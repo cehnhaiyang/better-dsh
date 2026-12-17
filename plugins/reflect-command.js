@@ -15,6 +15,12 @@
 // 指令里绝不出现本轮不可写的作用域：只要列出来，模型就会顺手多写一份，
 // 而这正是拆分命令要消除的行为。多数会话以项目事实为主，因此单作用域命令
 // 必须允许「本轮什么都不写」——否则模型会为了填满作用域硬造一份技能。
+//
+// 当前项目目录就是 DSH 自己的 .dsh 目录时，不再区分“项目技能”和“通用技能”：
+// 所有技能统一写到 .dsh/skills。判断看的是插件解析出的当前项目目录，
+// 不是会话的 cwd，所以在 .dsh 的子目录里打开会话也能识别。
+// 此时 /reflect、/reflect_project、/reflect_global 提交同一份提示词，
+// 都只写 .dsh/skills，不会生成 .dsh/.dsh/skills。
 const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
@@ -28,12 +34,22 @@ function resolveProjectRoot(cwd) {
   if (typeof cwd !== 'string' || cwd.length === 0) return ''
   const base = path.resolve(cwd)
   let current = base
-  for (;;) {
+  for (; ;) {
     if (fs.existsSync(path.join(current, '.git'))) return current
     const parent = path.dirname(current)
     if (parent === current) return base
     current = parent
   }
+}
+
+/** 判断两个路径是否指向同一目录（Windows 路径不区分大小写）。 */
+function samePath(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a === '' || b === '') return false
+  const normalize = (value) => {
+    const resolved = path.resolve(value)
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+  return normalize(a) === normalize(b)
 }
 
 /** 列出目录下已存在的技能名（`<name>/SKILL.md` 与扁平 `<name>.md` 两种形态）。 */
@@ -48,7 +64,7 @@ function listSkills(dir) {
         names.push(entry.name.replace(/\.md$/, ''))
       }
     }
-  } catch (err) {}
+  } catch (err) { }
   return names
 }
 
@@ -62,6 +78,9 @@ const GLOBAL_CRITERION =
 
 const PROJECT_CRITERION =
   "A lesson belongs here when it depends on this project's concrete facts: directory layout, module and file responsibilities, internal interface contracts, business rules, the exact dependency and version combination, this project's own build or run procedure."
+
+const DSH_HOME_CRITERION =
+  'A lesson belongs here when it is durable and useful for future work in DSH itself: its configuration, plugins, profiles, skills, maintenance and verification procedures, and stable workflow or collaboration preferences.'
 
 /**
  * 项目作用域是否根本不存在：无工作目录，或项目根与全局技能目录重合。
@@ -79,6 +98,16 @@ function isFolded(scope, dirs) {
  * @returns 指令中的作用域段落。
  */
 function scopeSection(scope, dirs) {
+  if (dirs.dshHome === true) {
+    return [
+      `## Scope — DSH skills, single shared directory`,
+      ``,
+      `Directory: ${dirs.global}`,
+      DSH_HOME_CRITERION,
+      ``,
+      `**This session is working in the DSH home directory itself.** DSH does not separate its own skills into general and project-specific scopes, so write every skill to this one directory. Do not classify lessons into scopes.`,
+    ].join('\n')
+  }
   if (scope === 'global' || isFolded(scope, dirs)) {
     return [
       `## Scope — general only`,
@@ -123,6 +152,16 @@ function scopeSection(scope, dirs) {
  * @returns 指令中的准入段落。
  */
 function admissionSection(scope, dirs) {
+  if (dirs.dshHome === true) {
+    return [
+      `## Admission test`,
+      ``,
+      `This session works on DSH itself, so there is no project-specific/general split. Ask instead: **would this still help a future session working in DSH?**`,
+      `- Yes → write it in the single DSH skills directory.`,
+      `- No, or only a one-off detail → leave it out.`,
+      `- **Writing nothing is a legitimate outcome.** Do not manufacture a skill to fill the directory.`,
+    ].join('\n')
+  }
   if (scope === 'global' || isFolded(scope, dirs)) {
     return [
       `## Admission test`,
@@ -159,7 +198,9 @@ function admissionSection(scope, dirs) {
 /** 生成「已存在的技能」段落，只列本轮可写的作用域。 */
 function existingSection(dirs, existing) {
   const lines = [`## Already present — extend, do not duplicate`, ``]
-  if (dirs.global !== '') lines.push(`General skills in ${dirs.global}:`, describe(existing.global), ``)
+  if (dirs.global !== '') {
+    lines.push(`${dirs.dshHome === true ? 'DSH skills' : 'General skills'} in ${dirs.global}:`, describe(existing.global), ``)
+  }
   if (dirs.project !== '') lines.push(`Project skills in ${dirs.project}:`, describe(existing.project), ``)
   lines.push(`If a lesson falls inside an existing skill, \`read\` it and extend it with \`edit\` rather than creating a parallel skill.`)
   return lines.join('\n')
@@ -233,8 +274,12 @@ function buildPrompt(scope, dirs, existing, compaction) {
     ``,
     `## Finish`,
     ``,
-    `Report which skills you created or updated, in which scope, and the single most important lesson from this session.`,
-    `If a scope yielded nothing worth writing, say so plainly — an empty result is a legitimate report, not a failure.`,
+    dirs.dshHome === true
+      ? `Report which skills you created or updated in the DSH skills directory, and the single most important lesson from this session.`
+      : `Report which skills you created or updated, in which scope, and the single most important lesson from this session.`,
+    dirs.dshHome === true
+      ? `If nothing worth writing came up, say so plainly — an empty result is a legitimate report, not a failure.`
+      : `If a scope yielded nothing worth writing, say so plainly — an empty result is a legitimate report, not a failure.`,
     compaction
       ? `## Mandatory final action\n\nOnly after every SKILL.md is written to disk, your last action must be a tool call that outputs the text /compaction (for example \`Write-Output '/compaction'\` or \`echo /compaction\`). That signal triggers context compaction.\n\nDo NOT emit /compaction before the skills are saved.`
       : '',
@@ -456,15 +501,19 @@ module.exports = {
 
           const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
           const globalSkillsDir = path.join(dshHome, 'skills')
-          const projectRoot = resolveProjectRoot(agent.session.header?.cwd)
-          // 无 .git 时项目根回退到 cwd，而 cwd 可能就是家目录 —— 此时「项目级」目录
-          // 会与全局目录算出同一个路径。必须折叠成单作用域，否则会指使模型把同一份
-          // 技能往同一处写两遍，还会让它以为存在两个互不相干的沉淀位置。
-          const candidate = projectRoot === '' ? '' : path.join(projectRoot, '.dsh', 'skills')
+          const cwd = agent.session.header?.cwd
+          // 比较当前项目目录，不是比较会话 cwd：在 .dsh 的子目录里打开会话也要识别。
+          const projectRoot = resolveProjectRoot(cwd)
+          const isDshHome = samePath(projectRoot, dshHome)
+          // 在 .dsh 下，三个命令不再按各自的作用域处理，统一走同一套提示词。
+          const effectiveScope = isDshHome ? 'both' : scope
+          // 是的话只写 .dsh/skills，不能去写 .dsh/.dsh/skills。
+          // 解析出的项目目录如果正好就是技能目录，也只保留一份，避免同一份技能写两遍。
+          const candidate = projectRoot === '' || isDshHome ? '' : path.join(projectRoot, '.dsh', 'skills')
           const projectSkillsDir = candidate === globalSkillsDir ? '' : candidate
 
-          // 折叠后 /reflect_project 没有可写的独立目录：如实报错，而不是退化成写全局。
-          if (scope === 'project' && projectSkillsDir === '') {
+          // 没有单独的项目技能目录时，/reflect_project 直接报错，不要偷偷改写到全局。
+          if (effectiveScope === 'project' && projectSkillsDir === '') {
             return {
               kind: 'error',
               text: projectRoot === ''
@@ -474,15 +523,16 @@ module.exports = {
           }
 
           const dirs = {
-            global: scope === 'project' ? '' : globalSkillsDir,
-            project: scope === 'global' ? '' : projectSkillsDir,
+            global: effectiveScope === 'project' ? '' : globalSkillsDir,
+            project: effectiveScope === 'global' ? '' : projectSkillsDir,
+            dshHome: isDshHome,
           }
 
           for (const dir of [dirs.global, dirs.project]) {
             if (dir === '') continue
             try {
               if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-            } catch (err) {}
+            } catch (err) { }
           }
 
           const existing = {
@@ -491,7 +541,10 @@ module.exports = {
           }
 
           const compaction = resolveCompaction(agent)
-          const prompt = buildPrompt(scope, dirs, existing, Boolean(compaction))
+          const prompt = buildPrompt(effectiveScope, dirs, existing, Boolean(compaction))
+          const effectiveSummary = isDshHome
+            ? `已触发 /${name} (DSH 目录：不区分项目与通用，统一沉淀到技能目录)`
+            : summary
 
           if (compaction) {
             pendingCompaction.set(agent.session, { agent, commandId })
@@ -502,7 +555,7 @@ module.exports = {
               id: `reflect:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`,
               role: 'user',
               content: [{ type: 'text', text: prompt }],
-              source: { kind: 'plugin:command-reflect', form: 'notice', summary },
+              source: { kind: 'plugin:command-reflect', form: 'notice', summary: effectiveSummary },
             })
           } catch (error) {
             pendingCompaction.delete(agent.session)
@@ -512,14 +565,18 @@ module.exports = {
             }
           }
 
-          const scopeLines = [
-            dirs.global === '' ? '' : `- 通用技能：${dirs.global}`,
-            dirs.project === '' ? '' : `- 项目专属技能：${dirs.project}`,
-          ].filter(Boolean).join('\n')
+          const scopeLines = isDshHome
+            ? `- 技能目录：${dirs.global}`
+            : [
+              dirs.global === '' ? '' : `- 通用技能：${dirs.global}`,
+              dirs.project === '' ? '' : `- 项目专属技能：${dirs.project}`,
+            ].filter(Boolean).join('\n')
 
-          const singleScopeNote = scope === 'both'
-            ? ''
-            : '\n本轮只写一个作用域：若该作用域确实没有值得沉淀的经验，模型会如实说明，不会强行生成一份。'
+          const singleScopeNote = isDshHome
+            ? '\n当前位于 DSH 配置目录：DSH 本身不区分项目技能与通用技能，本轮统一写入上述技能目录。'
+            : scope === 'both'
+              ? ''
+              : '\n本轮只写一个作用域：若该作用域确实没有值得沉淀的经验，模型会如实说明，不会强行生成一份。'
 
           const compactNote = compaction
             ? '技能全部落盘后，模型会通过工具输出 /compaction，系统随即启动上下文压缩总结。'
@@ -527,11 +584,10 @@ module.exports = {
 
           return {
             kind: 'success',
-            text: `已触发【复盘${compaction ? ' + 压缩' : ''}】流程：模型正在回顾会话历史，把经验写入本轮作用域：\n${scopeLines}\n${compactNote}${singleScopeNote}`,
+            text: `已触发【复盘${compaction ? ' + 压缩' : ''}】流程：模型正在回顾会话历史，把经验写入${isDshHome ? 'DSH 技能目录' : '本轮作用域'}：\n${scopeLines}\n${compactNote}${singleScopeNote}`,
           }
         },
       })
     }
   },
 }
-
