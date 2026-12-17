@@ -163,11 +163,12 @@ module.exports = {
     // 每次模型调用装配系统提示词时，按当前注入清单实时读取文件。
     // global: true：本插件挂在宿主层，需要看到所有会话的装配事件。
     ctx.on('system-prompt/assemble', async (assembly, context, next) => {
-      const agent = context.agent
-      if (agent === undefined) return next()
-      const cwd = agent.session.header.cwd
+      // 0.3.0-rc.2 的 AssembleContext 只带 session / scope / signal，不再有 agent。
+      const session = context.session
+      if (session === undefined) return next()
+      const cwd = session.header.cwd
       if (typeof cwd !== 'string' || cwd.length === 0) return next()
-      const paths = stateOf(agent.session)
+      const paths = stateOf(session)
       if (paths.length === 0) return next()
 
       const parts = []

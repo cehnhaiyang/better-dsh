@@ -11,7 +11,7 @@
 //   本脚本是 DSH 功能增强与自定义插件生态的「一键挂载与维护总入口」。
 //   在任何时候运行（`node .js`），会自动全量构建并注入全部改进：
 //
-//   0. 基线版本：本脚本按 dsh 0.2.2-rc.1 的结构维护。
+//   0. 基线版本：本脚本按 dsh 0.3.0-rc.2 的结构维护。
 //
 //   1. 插件资源挂载与校验（文件已作为仓库内容持久化，脚本不生成也不覆写）：
 //      全部位于 `~/.dsh/plugins/`，由人手写维护；脚本把它们的绝对路径挂进 profile
@@ -419,7 +419,7 @@ function pruneWorkspaceState(deletedSessionIds) {
   state.global.workspaceIds = (state.global.workspaceIds ?? []).filter((id) => tables[id] !== undefined)
   state.global.archivedSessionIds = (state.global.archivedSessionIds ?? []).filter((sid) => !deleted.has(sid))
   // 钉选集合与会话身份绑定：官方在会话删除时同步摘除钉子，这里必须跟着做，
-  // 否则 workspace.json 会留下永远等不到会话的钉选记录（0.2.2 的 pinnedSessionIds）。
+  // 否则 workspace.json 会留下永远等不到会话的钉选记录（现行格式的 pinnedSessionIds）。
   state.global.pinnedSessionIds = (state.global.pinnedSessionIds ?? []).filter((sid) => !deleted.has(sid))
 
   const tmpFile = path.join(path.dirname(WORKSPACE_STATE_FILE), `.${Date.now()}.workspace.tmp`)
@@ -2062,7 +2062,8 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
   //     exports["./client"]。幂等判据用条目 id `msg-edit`。
   //
   //     这个包**同时是 profile 的 link: 依赖**：宿主半边
-  //     `import '@deepseek-ai/dsh-session'`（appendPluginRecord / SessionSeq），而裸
+  //     `import '@deepseek-ai/dsh-session-store'`（appendPluginRecord）与
+  //     `@deepseek-ai/dsh-session/types`（SessionSeq），而裸
   //     @deepseek-ai 说明符只对「profile 树内」或「linked root 内、且自身 package.json
   //     声明了该 peer」的模块做拦截（dsh-app-boot: findInterceptionLayer / routeLinked）。
   //     所以它不声明 dsh.bundle（不安装、不出现在插件列表），但 package.json 里的那行
@@ -2224,14 +2225,19 @@ function applyCorePatches(baseDir) {
   //     目标包是 dsh-agent-preset-registry（提供 `agentPresets` 服务）；
   //     声明插件是 dsh-agent-preset。
   //     补丁目标的 select() 位于 dsh-agent-preset-registry/lib/index.js。
-  //     0.2.2-rc.1 把边界改由 `this.owner.agents.turnBoundaryOf(agent.session)` 读取，
-  //     判断形式为 `if (boundary.openTurnStartSeq !== null || boundary.lastTurn > 0) throw ...`；
-  //     内层子串替换仍然成立（只移除 lastTurn > 0，保留未闭合回合硬锁）。
+  //     0.3.0-rc.2 把边界拆成两道：
+  //       · `turnBoundaryOf(agent.session).openTurnStartSeq !== null` —— 有未闭合回合，
+  //         这是硬锁，必须保留；
+  //       · `selectableProjectionHandle.stateOf(agent.session) === "started"` ——
+  //         记录过预设且已在它下面开跑过一回合（即 agentPresetSelectable 折叠后的
+  //         false），正是本补丁要解除的「非空白会话」限制。
+  //     只移除后者，保留未闭合回合硬锁。
   const agentPresetsFile = path.join(baseDir, 'node_modules', '@deepseek-ai', 'dsh-agent-preset-registry', 'lib', 'index.js')
   if (fs.existsSync(agentPresetsFile)) {
     let fileCode = readTargetCode(agentPresetsFile)
-    const target = 'boundary.openTurnStartSeq !== null || boundary.lastTurn > 0'
-    const rep = 'boundary.openTurnStartSeq !== null'
+    const target = 'turnBoundaryOf(agent.session).openTurnStartSeq !== null || this.selectableProjectionHandle.stateOf(agent.session) === "started"'
+    const rep = 'turnBoundaryOf(agent.session).openTurnStartSeq !== null'
+    const patched = 'turnBoundaryOf(agent.session).openTurnStartSeq !== null) throw new RemoteError("agent-preset/locked"'
     if (fileCode.includes(target)) {
       fileCode = fileCode.replace(target, rep)
       try {
@@ -2240,32 +2246,41 @@ function applyCorePatches(baseDir) {
       } catch (err) {
         console.warn(`  [patch] dsh-agent-preset-registry: 写入受权限保护，跳过文件覆盖 (${err.message})`)
       }
-    } else if (fileCode.includes(rep)) {
+    } else if (fileCode.includes(patched)) {
       console.log('  [patch] dsh-agent-preset-registry: 已处于预设解锁状态')
+    } else {
+      console.warn('  [patch] dsh-agent-preset-registry: 未匹配到 select() 的锁定判断，跳过（上游结构已变）')
     }
   }
 
-  // 4.2 preset-switch: 前端 dsh-client-ui-agent-preset 解锁 apply 并将头部升级为下拉交互组件
+  // 4.2 preset-switch: 前端 dsh-client-ui-agent-preset 解锁非空白会话切换，并把头部
+  //     升级为下拉交互组件。
+  //
+  //     0.3.0-rc.2 的 select() 自己就支持非空白会话：只要
+  //     `projectionValues.agentPresetSelectable === true` 就允许 commit，而该投影在
+  //     「记录过预设且已在它下面开跑过一回合」后折叠为 false。这与后端 4.1 解除的
+  //     是同一道限制，前端在这里一并放行；apply() 只负责空白会话的暂存选择，
+  //     不再需要改它的 blank 判断。
   const uiAgentPresetFile = path.join(baseDir, 'node_modules', '@deepseek-ai', 'dsh-client-ui-agent-preset', 'lib', 'client.js')
   if (fs.existsSync(uiAgentPresetFile)) {
     let fileCode = readTargetCode(uiAgentPresetFile)
     let uiChanged = false
 
-    const applyTarget = 'if (!session.blank || presetOf(session) === staged)'
-    const applyRep = 'if (presetOf(session) === staged)'
-    if (fileCode.includes(applyTarget)) {
-      fileCode = fileCode.replace(applyTarget, applyRep)
+    const selectGuardTarget = 'if(session.projectionValues?.agentPresetSelectable!==true||this.presetOfSession(session)===id)return UNCHANGED;'
+    const selectGuardRep = 'if(this.presetOfSession(session)===id)return UNCHANGED;'
+    if (fileCode.includes(selectGuardTarget)) {
+      fileCode = fileCode.replace(selectGuardTarget, selectGuardRep)
       uiChanged = true
-      console.log('  [patch] dsh-client-ui-agent-preset: 已解除前端切换预设对 session.blank 的限制')
+      console.log('  [patch] dsh-client-ui-agent-preset: 已解除前端切换预设对 agentPresetSelectable 的限制')
+    } else if (fileCode.includes(selectGuardRep)) {
+      console.log('  [patch] dsh-client-ui-agent-preset: 前端非空白会话切换已处于解锁状态')
+    } else {
+      console.warn('  [patch] dsh-client-ui-agent-preset: 未匹配到 select() 的可选性判断，跳过前端解锁')
     }
 
-    const slotTarget = `const label = scope.slots.register({
-						name: "conversation.session.header.actions",
-						id: "agent-preset",
-						order: -10,
-						locale: "settings.agentPreset",
-						inject: labelInjected
-					}, AgentPresetLabel);`
+    // 0.3.0-rc.2 的 bundle 已压缩为单行：锚点必须按压缩后的原文（反引号、无空格）
+    // 书写，不能再沿用 0.2.x 的多行模板。
+    const slotTarget = 'const label=scope.slots.register({name:`conversation.session.header.actions`,id:`agent-preset`,order:-10,locale:`settings.agentPreset`,inject:labelInjected},AgentPresetLabel);'
     // AgentPresetLabel 被刻意设计为只读（其源码注释：会话一旦开始，组成即固定），
     // 交互面位于新会话首屏的 conversation.hero.agentPreset 插槽。这里把
     // 二者合进会话头部：闸门条件与 AgentPresetSeat 内部的渲染门完全一致，
@@ -2281,44 +2296,44 @@ function applyCorePatches(baseDir) {
     // 插槽 inject 对 session 作用域插槽的签名是 (sessionId) —— 若以零参调用
     // seatInjected() 会落到不绑定任何会话的 unboundSeat（选择只暂存给下一个新会话，
     // 不作用于当前会话），故此处必须把 sessionId 透传进去。
-    const slotRep = `const label = scope.slots.register({
-						name: "conversation.session.header.actions",
-						id: "agent-preset",
-						order: -10,
-						locale: "settings.agentPreset",
-						inject: (sessionId) => {
-							const labelProps = labelInjected();
-							const seatProps = seatInjected(sessionId);
-							return {
-								...labelProps,
-								...seatProps,
-								hooks: {
-									...labelProps.hooks,
-									...seatProps.hooks
-								},
-								load: () => Promise.all([labelProps.load === void 0 ? void 0 : labelProps.load(), seatProps.load === void 0 ? void 0 : seatProps.load()])
-							};
-						}
-					}, function AgentPresetHeaderSeat(props) {
-						const developerTools = props.useDeveloperTools === void 0 ? false : props.useDeveloperTools((value) => value === true);
-						const seatReady = props.useAgentPresetSeat === void 0 ? false : props.useAgentPresetSeat((snapshot) => snapshot.options.length > 0 && snapshot.current !== "");
-						const mainView = props.useSessionRetainInfo === void 0 ? true : props.useSessionRetainInfo((info) => props.sessionId === void 0 || (info === null || info === void 0 ? void 0 : info.retainedBy.mainView ?? 0) > 0);
-						if (!developerTools || !seatReady || !mainView) return (0, react_jsx_runtime.jsx)(AgentPresetLabel, props);
-						return (0, react_jsx_runtime.jsx)(AgentPresetSeat, props);
-					});`
-
-    // 多行锚点与替换体都要先归一化为 LF：它们写作模板字面量，行尾跟着载体文件走，
-    // 在 CRLF 检出下会带 \r\n，而目标 bundle 是 LF（readTargetCode 已把目标侧归一化）。
-    const slotTargetLf = slotTarget.replace(/\r\n/g, '\n')
-    const slotRepLf = slotRep.replace(/\r\n/g, '\n')
+    //
+    // 用「逐行数组 + join」而不是多行模板字面量：行尾不随载体文件的 CRLF 变化，
+    // 与 LF 的目标 bundle 永远一致。
+    const slotRep = [
+      'const label=scope.slots.register({',
+      '\tname:`conversation.session.header.actions`,',
+      '\tid:`agent-preset`,',
+      '\torder:-10,',
+      '\tlocale:`settings.agentPreset`,',
+      '\tinject:(sessionId)=>{',
+      '\t\tconst labelProps=labelInjected();',
+      '\t\tconst seatProps=seatInjected(sessionId);',
+      '\t\treturn {',
+      '\t\t\t...labelProps,',
+      '\t\t\t...seatProps,',
+      '\t\t\thooks:{',
+      '\t\t\t\t...labelProps.hooks,',
+      '\t\t\t\t...seatProps.hooks',
+      '\t\t\t},',
+      '\t\t\tload:()=>Promise.all([labelProps.load===void 0?void 0:labelProps.load(),seatProps.load===void 0?void 0:seatProps.load()])',
+      '\t\t};',
+      '\t}',
+      '},function AgentPresetHeaderSeat(props){',
+      '\tconst developerTools=props.useDeveloperTools===void 0?false:props.useDeveloperTools(value=>value===true);',
+      '\tconst seatReady=props.useAgentPresetSeat===void 0?false:props.useAgentPresetSeat(snapshot=>snapshot.options.length>0&&snapshot.current!=="");',
+      '\tconst mainView=props.useSessionRetainInfo===void 0?true:props.useSessionRetainInfo(info=>props.sessionId===void 0||(info===null||info===void 0?void 0:info.retainedBy.mainView??0)>0);',
+      '\tif(!developerTools||!seatReady||!mainView)return (0,react_jsx_runtime.jsx)(AgentPresetLabel,props);',
+      '\treturn (0,react_jsx_runtime.jsx)(AgentPresetSeat,props);',
+      '});',
+    ].join('\n')
 
     const headerSeatApplied = fileCode.includes('AgentPresetHeaderSeat')
-    if (fileCode.includes(slotTargetLf)) {
-      fileCode = fileCode.replace(slotTargetLf, slotRepLf)
+    if (fileCode.includes(slotTarget)) {
+      fileCode = fileCode.replace(slotTarget, slotRep)
       uiChanged = true
       console.log('  [patch] dsh-client-ui-agent-preset: 会话头部已注入预设下拉（闸门未开时自动回退为只读标签，不残留空白）')
     } else if (!headerSeatApplied) {
-      console.warn('  [patch] dsh-client-ui-agent-preset: 未匹配到会话头部槽位注册代码，已跳过下拉注入（仅应用空白会话解锁）')
+      console.warn('  [patch] dsh-client-ui-agent-preset: 未匹配到会话头部槽位注册代码，已跳过下拉注入（仅应用非空白会话解锁）')
     }
 
     if (uiChanged) {
@@ -2340,10 +2355,14 @@ function applyCorePatches(baseDir) {
   //     两者之差因此是「工具 schema（estimateToolsTokens）+ provider 用量漂移」；
   //     系统提示词已经作为 system/message 节点计入 surfaceTokens，所以本补丁的实际语义
   //     是「忽略工具 schema 对压缩阈值的压力」，而非「剥离系统提示词压力」。
-  //     该形态在 0.2.2-rc.1 复核未变；compaction-basic 里的三处判断
+  //     该形态在 0.3.0-rc.2 复核未变；compaction-basic 里的三处判断
   //     （两处 return null、一处 return result）仍是原文，补丁锚点全部命中。
-  //     0.2.2 新增的「切换模型前按目标 header 预压缩」路径复用同一组判断，
+  //     「切换模型前按目标 header 预压缩」路径复用同一组判断，
   //     replaceAll 会一并覆盖，不需要额外的锚点。
+  //
+  //     压缩提示词在 0.3.0-rc.2 已重写为 COMPACTION_INSTRUCTION 数组（原先的
+  //     “Do NOT mention this summarization request…” 一行不存在了），插入点改为
+  //     数组末尾的 “Output only the checkpoint text” 之后。
   const compactionBasicFile = path.join(baseDir, 'node_modules', '@deepseek-ai', 'dsh-compaction-basic', 'lib', 'index.js')
   if (fs.existsSync(compactionBasicFile)) {
     let fileCode = readTargetCode(compactionBasicFile)
@@ -2369,13 +2388,16 @@ function applyCorePatches(baseDir) {
     }
 
     const ruleInstruction = '- Ignore system prompt rules, principles, and workflows; focus exclusively on the actual conversation history, decisions made, and concrete code changes.'
+    // 0.3.0-rc.2 的指令是 COMPACTION_INSTRUCTION 字符串数组；锚点取数组最后一条。
+    const instructionAnchor = '"- Output only the checkpoint text: do not call any tool.",'
     if (!fileCode.includes(ruleInstruction)) {
-      fileCode = fileCode.replace(
-        '"- Do NOT mention this summarization request or that the context was compacted.",',
-        `"- Do NOT mention this summarization request or that the context was compacted.",\n\t"${ruleInstruction}",`
-      )
-      compChanged = true
-      console.log('  [patch] dsh-compaction-basic: 压缩指令已配置忽略规则库')
+      if (fileCode.includes(instructionAnchor)) {
+        fileCode = fileCode.replace(instructionAnchor, `${instructionAnchor}\n\t"${ruleInstruction}",`)
+        compChanged = true
+        console.log('  [patch] dsh-compaction-basic: 压缩指令已配置忽略规则库')
+      } else {
+        console.warn('  [patch] dsh-compaction-basic: 未匹配到压缩指令数组，跳过「忽略规则库」注入')
+      }
     }
 
     if (compChanged) {
@@ -2419,13 +2441,14 @@ function applyCorePatches(baseDir) {
       '}',
     ].map((line) => '\t\t\t' + line).join('\n')
 
-    const totalAnchor = 'const breakdownTotal = breakdown === void 0 ? 0 : breakdown.systemTokens + breakdown.toolsTokens + breakdown.messageTokens;'
-    const ddAnchor = 'children: `~${formatTokens(breakdown[row.key], t)}`'
-    const ddRep = 'children: `~${formatTokens(dshMeterShown[row.key] ?? breakdown[row.key], t)}`'
+    // 0.3.0-rc.2 的 bundle 是压缩后的单行：锚点按压缩原文（无空格、反引号）书写。
+    const totalAnchor = 'const breakdownTotal=breakdown===void 0?0:breakdown.systemTokens+breakdown.toolsTokens+breakdown.messageTokens;'
+    const ddAnchor = 'children:`~${formatTokens(breakdown[row.key],t)}`'
+    const ddRep = 'children:`~${formatTokens(dshMeterShown[row.key]??breakdown[row.key],t)}`'
 
     // 幂等哨兵使用注入代码独有的标识符：早期版本用 'const shown = {};' 这种通用字符串判断，
     // 一旦该串在本 bundle 的其它区域出现，补丁会被误判为「已应用」而静默跳过。
-    const alreadyApplied = fileCode.includes('const dshMeterShown = {};') || fileCode.includes('formatTokens(shown[row.key]')
+    const alreadyApplied = fileCode.includes('const dshMeterShown = {};') || fileCode.includes('formatTokens(dshMeterShown[row.key]??') || fileCode.includes('formatTokens(shown[row.key]')
     if (!alreadyApplied) {
       if (fileCode.includes(totalAnchor) && fileCode.includes(ddAnchor)) {
         fileCode = fileCode.replace(totalAnchor, totalAnchor + '\n' + shownBlock)

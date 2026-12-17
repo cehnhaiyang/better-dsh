@@ -15,8 +15,8 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@deepseek-ai/dsh-home-paths": ">=0.2.2-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.2",
     "@deepseek-ai/schemastery": "^3.19.0"
   },
   "dsh": {
@@ -24,6 +24,7 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-commands",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-settings"

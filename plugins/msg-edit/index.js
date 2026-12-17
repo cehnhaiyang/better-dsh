@@ -24,7 +24,7 @@
  */
 
 import { SessionSeq } from '@deepseek-ai/dsh-session/types';
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 
 /** Plugin name; the bundle patch row id and the row `name` must both equal the package name. */
 export const name = 'msg-edit';

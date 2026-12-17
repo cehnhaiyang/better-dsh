@@ -135,11 +135,12 @@ module.exports = {
     })
 
     ctx.on('system-prompt/assemble', async (assembly, context, next) => {
-      const agent = context.agent
-      const name = agent === undefined ? undefined : activeModes.get(agent.session)
+      // 0.3.0-rc.2 的 AssembleContext 只带 session / scope / signal，不再有 agent。
+      const session = context.session
+      const name = session === undefined ? undefined : activeModes.get(session)
       const spec = name === undefined ? undefined : MODES[name]
       if (spec === undefined) return next()
-      const cwd = agent.session.header.cwd
+      const cwd = session.header.cwd
       const [principle, workflow] = await Promise.all([
         readWorkspaceFile(cwd, PRINCIPLE_FILE),
         readWorkspaceFile(cwd, spec.workflow),
