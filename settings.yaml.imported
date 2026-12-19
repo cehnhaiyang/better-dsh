@@ -8,36 +8,6 @@
         api: openai-completions
         baseURL: http://127.0.0.1:3065/v1
         models:
-          - id: cn:deepseek-v4.1-flash
-            name: cn:deepseek-v4.1-flash
-            contextWindow: 1000000
-            input:
-              - text
-              - image
-            reasoningEfforts:
-              low: low
-              high: high
-              max: max
-          - id: global:deepseek-v4.1-flash
-            name: global:deepseek-v4.1-flash
-            contextWindow: 1000000
-            input:
-              - text
-              - image
-            reasoningEfforts:
-              low: low
-              high: high
-              max: max
-          - id: trea:deepseek-v4.1-flash
-            name: trea:deepseek-v4.1-flash
-            contextWindow: 1000000
-            input:
-              - text
-              - image
-            reasoningEfforts:
-              low: low
-              high: high
-              max: max
           - id: glm-5.2
             name: glm-5.2
             contextWindow: 1000000
@@ -55,9 +25,29 @@
               low: low
               high: high
               max: max
-          - id: gemini-3-flash
-            name: gemini-3-flash
+          - id: glm-5.4
+            name: glm-5.4
+            contextWindow: 1000000
             input:
               - text
               - image
+            reasoningEfforts:
+              high: high
+          - id: deepseek-v4.1-flash
+            name: deepseek-v4.1-flash
+            contextWindow: 1000000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              low: low
+              high: high
+              max: max
+          - id: sensenova-6-9-flash
+            name: sensenova-6-9-flash
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              max: max
             contextWindow: 1000000

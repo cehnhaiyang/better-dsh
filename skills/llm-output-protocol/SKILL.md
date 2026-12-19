@@ -59,9 +59,22 @@ These are not in tension; they operate on different sides.
 
 **Pin the single owner.** Put the protocol in one module, and add a test assertion that the caller contains no second copy of the recognition regex. Two copies drift, and the drift is the leak.
 
-## 6. Prompt authoring style for this kind of instruction
+## 6. Authoritative fields and derived formats
+
+When one generation step owns a source payload and a later step only encodes it into another format, treat the source payload as the single source of truth:
+
+- The later prompt requests only the derived fields. Never ask the model to regenerate the source field.
+- Remove the retired field from the prompt example, response validator, type, persistence shape, import/export schema, UI reader, and tests in the same change.
+- Do not keep an empty value, optional fallback, compatibility branch, or legacy import rule for a field the user removed. An optional fallback still keeps the old contract alive and permits the two representations to drift.
+- Give the model only instructions that affect the current output. Internal pipeline history, implementation labels, synchronization explanations, and notes to future developers belong in code comments or documentation, not in the model prompt.
+- Verify the cut-over by exercising the prompt and parser with a representative response: the derived response is accepted, the retired field is not required or stored, and the source payload is read from its authority.
+
+This prevents duplicate generation, stale fields that remain accidentally required, and prompts that contain engineering commentary instead of an actionable output contract.
+
+## 7. Prompt authoring style for this kind of instruction
 
 - **Say what to do and the exact output.** Drop persuasion, rationale, threats ("this step is mandatory"), and self-check rituals. They dilute the instruction and the model weights them as noise.
 - **Do not invent sections** (extra "why this matters", "self-audit before replying", "output rules" blocks) around a spec the user supplied. Keep the user's own headings and wording; if they wrote the spec, they chose its structure.
 - Keep the tone of the rest of the prompt file. A single voice reads as one instruction; a mix of imperatives and essays reads as several.
 - State the *shape* once and reference it elsewhere ("produce the block described above"), never twice.
+

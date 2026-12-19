@@ -74,13 +74,13 @@ function describe(names) {
 }
 
 const GLOBAL_CRITERION =
-  'A lesson belongs here when it stays true and actionable after this project is forgotten: language and tool behavior, pitfalls, debugging and verification procedure, stable user collaboration preferences, general architecture or naming principles.'
+  'Keep only lessons that stay true and actionable in an unrelated repository: language/tool behavior, failure modes, debugging or verification procedures, stable user collaboration preferences, and general architecture or naming principles.'
 
 const PROJECT_CRITERION =
-  "A lesson belongs here when it depends on this project's concrete facts: directory layout, module and file responsibilities, internal interface contracts, business rules, the exact dependency and version combination, this project's own build or run procedure."
+  "Keep only lessons that depend on this project's concrete facts: directory layout, module/file responsibilities, internal interface contracts, business rules, exact dependency/version combinations, or this project's build/run procedure."
 
 const DSH_HOME_CRITERION =
-  'A lesson belongs here when it is durable and useful for future work in DSH itself: its configuration, plugins, profiles, skills, maintenance and verification procedures, and stable workflow or collaboration preferences.'
+  'Keep only lessons that stay durable and useful for future work in DSH itself: its configuration, plugins, profiles, skills, maintenance/verification procedures, and stable workflow or collaboration preferences.'
 
 /**
  * 项目作用域是否根本不存在：无工作目录，或项目根与全局技能目录重合。
@@ -100,48 +100,42 @@ function isFolded(scope, dirs) {
 function scopeSection(scope, dirs) {
   if (dirs.dshHome === true) {
     return [
-      `## Scope — DSH skills, single shared directory`,
+      `## Scope — DSH skills (single directory)`,
       ``,
-      `Directory: ${dirs.global}`,
-      DSH_HOME_CRITERION,
-      ``,
-      `**This session is working in the DSH home directory itself.** DSH does not separate its own skills into general and project-specific scopes, so write every skill to this one directory. Do not classify lessons into scopes.`,
+      `- Directory: \`${dirs.global}\``,
+      `- Rule: ${DSH_HOME_CRITERION}`,
+      `- Do not split lessons into general vs. project-specific scopes; write everything to this directory.`,
     ].join('\n')
   }
   if (scope === 'global' || isFolded(scope, dirs)) {
     return [
-      `## Scope — general only`,
+      `## Scope — General only`,
       ``,
-      `Directory: ${dirs.global}`,
-      GLOBAL_CRITERION,
-      ``,
+      `- Directory: \`${dirs.global}\``,
+      `- Rule: ${GLOBAL_CRITERION}`,
       scope === 'global'
-        ? `**Write no project-specific skill this round**, even when the conversation is full of project facts. Those belong to \`/reflect_project\`.`
-        : `**No separate project scope exists for this session** (no workspace directory, or the project root coincides with the global skills directory), so general skills are the only scope available.`,
+        ? `- **Write NO project-specific skill**, even if the conversation is mostly project work (those belong to \`/reflect_project\`).`
+        : `- **No separate project scope exists** (no workspace directory, or the project root coincides with the global skills directory). General skills are the only writable scope.`,
     ].join('\n')
   }
   if (scope === 'project') {
     return [
-      `## Scope — project-specific only`,
+      `## Scope — Project-specific only`,
       ``,
-      `Directory: ${dirs.project}`,
-      PROJECT_CRITERION,
-      ``,
-      `**Write no general skill this round**, even when a reusable lesson comes up. Those belong to \`/reflect_global\`.`,
+      `- Directory: \`${dirs.project}\``,
+      `- Rule: ${PROJECT_CRITERION}`,
+      `- **Write NO general skill**, even if a reusable lesson appeared (those belong to \`/reflect_global\`).`,
     ].join('\n')
   }
   return [
-    `## Two scopes — classify every lesson`,
+    `## Scope — Two directories (classify every lesson)`,
     ``,
-    `Classify every lesson individually. Never generalize a project-specific fact into a general skill, and never bury a general lesson inside a project skill.`,
-    ``,
-    `**1. General — reusable across projects**`,
-    `   Directory: ${dirs.global}`,
+    `1. **General (cross-project)**: \`${dirs.global}\``,
     `   ${GLOBAL_CRITERION}`,
-    ``,
-    `**2. Project-specific — this project only**`,
-    `   Directory: ${dirs.project}`,
+    `2. **Project-specific (this repo only)**: \`${dirs.project}\``,
     `   ${PROJECT_CRITERION}`,
+    ``,
+    `Never generalize a project fact into a general skill, and never bury a general rule inside a project skill.`,
   ].join('\n')
 }
 
@@ -154,55 +148,56 @@ function scopeSection(scope, dirs) {
 function admissionSection(scope, dirs) {
   if (dirs.dshHome === true) {
     return [
-      `## Admission test`,
+      `## Admission Test`,
       ``,
-      `This session works on DSH itself, so there is no project-specific/general split. Ask instead: **would this still help a future session working in DSH?**`,
-      `- Yes → write it in the single DSH skills directory.`,
-      `- No, or only a one-off detail → leave it out.`,
-      `- **Writing nothing is a legitimate outcome.** Do not manufacture a skill to fill the directory.`,
+      `For each candidate, ask: **would this still help a future session working in DSH?**`,
+      `- Yes → keep it.`,
+      `- No, or a one-off detail → skip it.`,
+      `- Returning zero skills is a valid outcome. Never manufacture a skill to fill the directory.`,
     ].join('\n')
   }
   if (scope === 'global' || isFolded(scope, dirs)) {
     return [
-      `## Admission test`,
+      `## Admission Test`,
       ``,
-      `Ask of every candidate: **would this still be correct and actionable in an unrelated repository, restated without reference to this project?**`,
+      `For each candidate, ask: **would this stay correct and actionable in an unrelated repo, with all references to this project removed?**`,
       `- Yes → write it here.`,
-      `- Only if the reader can see this project's code → **not this round's material.** Do not generalize it to make it fit; leave it out.`,
-      `- **Writing nothing is a legitimate outcome.** Most sessions are dominated by project-specific work. If nothing survives the test, report that the general scope yielded nothing and stop — never manufacture a skill to fill the scope.`,
+      `- Needs this repo's code or context → **skip it.** Do not abstract it to force a fit.`,
+      `- Returning zero skills is a valid outcome (most sessions are project-heavy). If nothing passes, say so plainly and stop.`,
     ].join('\n')
   }
   if (scope === 'project') {
     return [
-      `## Admission test`,
+      `## Admission Test`,
       ``,
-      `Ask of every candidate: **does this depend on this project's concrete facts — its paths, modules, contracts, dependencies, or its own way of building and running?**`,
+      `For each candidate, ask: **does this rely on this project's concrete paths, modules, contracts, dependencies, or build/run steps?**`,
       `- Yes → write it here.`,
-      `- A statement that would stay true in an unrelated repository → **not this round's material.** Leave it out rather than dressing it up as a project fact.`,
-      `- **Writing nothing is a legitimate outcome** when the session produced no project-specific lesson. Report that and stop.`,
+      `- Stays true in an unrelated repo → **skip it.** Do not disguise it as a project fact.`,
+      `- Returning zero skills is a valid outcome. If nothing passes, say so plainly and stop.`,
     ].join('\n')
   }
   return [
-    `## Classification rule`,
+    `## Classification & Admission Rule`,
     ``,
-    `Ask: **would this still be correct in an unrelated repository?**`,
-    `- Yes, once restated without reference to this project → general.`,
-    `- Only if the reader can see this project's code → project-specific.`,
-    `- Genuinely both layers → write it in both, each trimmed to its own scope. Never paste identical text into both.`,
-    `- **When in doubt, choose project-specific.** A wrongly generalized skill actively misleads in other projects; a project-specific skill at worst goes unused.`,
-    ``,
-    `A scope with no material gets no skill — report it as empty instead of writing a thin one to fill it.`,
+    `For each candidate, ask: **would this stay correct in an unrelated repo?**`,
+    `- Yes, once project references are removed → **general**.`,
+    `- Only with this repo's code or context → **project-specific**.`,
+    `- Genuinely two distinct layers → write one trimmed entry in each scope; never copy identical text into both.`,
+    `- **When in doubt, pick project-specific.** Over-generalized skills mislead other repos; project-specific ones at worst go unused.`,
+    `- If a scope has no qualifying lesson, leave it empty and report that plainly.`,
   ].join('\n')
 }
 
 /** 生成「已存在的技能」段落，只列本轮可写的作用域。 */
 function existingSection(dirs, existing) {
-  const lines = [`## Already present — extend, do not duplicate`, ``]
+  const lines = [`## Existing Skills (extend, do not duplicate)`, ``]
   if (dirs.global !== '') {
-    lines.push(`${dirs.dshHome === true ? 'DSH skills' : 'General skills'} in ${dirs.global}:`, describe(existing.global), ``)
+    lines.push(`${dirs.dshHome === true ? 'DSH skills' : 'General skills'} (\`${dirs.global}\`):`, describe(existing.global), ``)
   }
-  if (dirs.project !== '') lines.push(`Project skills in ${dirs.project}:`, describe(existing.project), ``)
-  lines.push(`If a lesson falls inside an existing skill, \`read\` it and extend it with \`edit\` rather than creating a parallel skill.`)
+  if (dirs.project !== '') {
+    lines.push(`Project skills (\`${dirs.project}\`):`, describe(existing.project), ``)
+  }
+  lines.push(`If a lesson belongs inside an existing skill, \`read\` it and merge via \`edit\` instead of creating a parallel file.`)
   return lines.join('\n')
 }
 
@@ -215,75 +210,85 @@ function existingSection(dirs, existing) {
  * @returns 完整的复盘指令文本。
  */
 function buildPrompt(scope, dirs, existing, compaction) {
-  // 路径说明必须与上面声明的作用域数量一致：/reflect 有两个作用域，只写一个具体
-  // 路径会让模型把两个作用域的技能都塞进项目目录；折叠成单作用域时则只有一个。
   const skillDir = dirs.project !== '' && scope !== 'global' ? dirs.project : dirs.global
   const skillPathLine = dirs.global !== '' && dirs.project !== ''
-    ? `Path: <scope directory above>/<skill-name>/SKILL.md — use the general directory for general skills and the project directory for project-specific ones. Start with YAML frontmatter, then the body:`
-    : `Path: ${skillDir}/<skill-name>/SKILL.md. Start with YAML frontmatter, then the body:`
+    ? `Path: \`<general or project directory above>/<skill-name>/SKILL.md\``
+    : `Path: \`${skillDir}/<skill-name>/SKILL.md\``
 
-  return [
-    `# Session Retrospective — Extract Skills`,
-    ``,
-    `Review the **entire conversation above** and extract durable engineering lessons into DSH skills: mistakes and their root causes, corrections the user made, tool and workflow rules, format preferences, hard-won facts about this environment.`,
-    ``,
+  const sections = [
+    [
+      `# Session Retrospective — Extract Skills`,
+      ``,
+      `Review the **entire conversation above** and persist durable engineering lessons into DSH skills using the filesystem tools (\`read\`, \`write\`, \`edit\`). Nothing is kept unless it is written to disk.`,
+    ].join('\n'),
+
     scopeSection(scope, dirs),
-    ``,
+
     admissionSection(scope, dirs),
-    ``,
-    `## What to extract, in priority order`,
-    ``,
-    `1. Mistakes made and their root cause — especially anything the user had to correct.`,
-    `2. Rules the user stated or enforced: tool usage, output format, workflow order, things never to do.`,
-    `3. Non-obvious facts about this environment, toolchain, or project that took real effort to establish.`,
-    `4. Procedures that worked and should be repeated.`,
-    ``,
-    `Skip what is already obvious from the code, and skip one-off details with no future use.`,
-    ``,
+
+    [
+      `## What to Extract (priority order)`,
+      ``,
+      `1. Mistakes made and their root causes — especially corrections from the user.`,
+      `2. Rules the user stated or enforced: tool usage, output format, workflow order, prohibitions.`,
+      `3. Non-obvious facts about this environment, toolchain, or codebase that required effort to verify.`,
+      `4. Repeatable procedures that worked.`,
+      ``,
+      `**Skip:** facts obvious from reading the code, transient status, unverified guesses, and one-off details with no future value.`,
+    ].join('\n'),
+
     existingSection(dirs, existing),
-    ``,
-    `## SKILL.md format`,
-    ``,
-    skillPathLine,
-    ``,
-    `    ---`,
-    `    name: <skill-name>`,
-    `    description: <one sentence: what this covers and when it should be read>`,
-    `    whenToUse: <optional: the situation that should trigger reading it>`,
-    `    ---`,
-    `    # <Title>`,
-    `    <the rule, why it holds, the concrete steps, the failure it prevents>`,
-    ``,
-    dirs.project === ''
-      ? ''
-      : `A project-specific skill's \`description\` must state that it applies to this project only, so it is never mistaken for a general practice elsewhere.`,
-    ``,
-    `## Language — English only`,
-    ``,
-    `Write every skill in **English**: the frontmatter (\`name\`, \`description\`, \`whenToUse\`) and the whole body. This holds regardless of the language of the conversation or of the user's messages. Skills are read by later sessions in unrelated projects, so one language keeps them consistent and retrievable.`,
-    ``,
-    `**Every skill listed above must be checked, and any that is not written in English must be rewritten in full, in English — not only the ones you happen to extend this round.** Read each one, then \`write\` the English version over it. Translate faithfully: keep every fact, and keep every command, path, version number and error string byte-for-byte. Drop nothing and summarize nothing. Leaving a non-English skill in place defeats this rule.`,
-    ``,
-    `## Writing rules`,
-    ``,
-    `- Write with the filesystem tools (\`read\`, \`write\`, \`edit\`). Nothing is retained unless it is on disk.`,
-    `- One skill per coherent topic. A few dense skills beat many thin ones.`,
-    `- Record the fact and its consequence, not the story of how you found it. Keep exact commands, paths, and error strings when they are the actionable part.`,
-    `- Every rule must be falsifiable — something a reader could actually violate. Drop anything that only restates the obvious.`,
-    `- No filler, and do not summarize the conversation back to the reader.`,
-    ``,
-    `## Finish`,
-    ``,
-    dirs.dshHome === true
-      ? `Report which skills you created or updated in the DSH skills directory, and the single most important lesson from this session.`
-      : `Report which skills you created or updated, in which scope, and the single most important lesson from this session.`,
-    dirs.dshHome === true
-      ? `If nothing worth writing came up, say so plainly — an empty result is a legitimate report, not a failure.`
-      : `If a scope yielded nothing worth writing, say so plainly — an empty result is a legitimate report, not a failure.`,
-    compaction
-      ? `## Mandatory final action\n\nOnly after every SKILL.md is written to disk, your last action must be a tool call that outputs the text /compaction (for example \`Write-Output '/compaction'\` or \`echo /compaction\`). That signal triggers context compaction.\n\nDo NOT emit /compaction before the skills are saved.`
-      : '',
-  ].filter(Boolean).join('\n')
+
+    [
+      `## SKILL.md Format`,
+      ``,
+      skillPathLine,
+      ``,
+      `\`\`\`markdown`,
+      `---`,
+      `name: <kebab-case-skill-name>`,
+      `description: <one sentence: what this covers and why it matters>`,
+      `whenToUse: <optional: concrete trigger condition for reading this skill>`,
+      `---`,
+      ``,
+      `# <Title>`,
+      ``,
+      `<actionable rule, why it holds, exact steps/commands, and the failure it prevents>`,
+      `\`\`\``,
+      ...(dirs.project === ''
+        ? []
+        : [``, `For every **project-specific** skill, \`description\` must explicitly state that it applies to this project only.`]),
+    ].join('\n'),
+
+    [
+      `## Writing Rules`,
+      ``,
+      `- **English only:** write every skill file (frontmatter \`name\`, \`description\`, \`whenToUse\`, and the entire body) in English, regardless of the conversation language. Preserve exact commands, paths, versions, and error strings verbatim.`,
+      `- **Grounded only:** record only facts, commands, paths, versions, and error strings that actually appeared in this conversation or tool output. Never fabricate or extrapolate.`,
+      `- **Dense & cohesive:** one skill per coherent topic; merge related lessons rather than fragmenting them.`,
+      `- **Rule over narrative:** state the fact and its consequence, not the story of discovering it.`,
+      `- **Falsifiable:** keep only rules a reader could actually violate. Cut filler and conversation recaps.`,
+    ].join('\n'),
+
+    [
+      `## Output Report`,
+      ``,
+      dirs.dshHome === true
+        ? `Briefly list which skills you created or updated in the DSH skills directory (or state plainly that nothing qualified), plus the single most important lesson from this session.`
+        : `Briefly list which skills you created or updated per scope (or state plainly which scope yielded nothing), plus the single most important lesson from this session.`,
+    ].join('\n'),
+
+    ...(compaction
+      ? [[
+        `## Mandatory Final Action`,
+        ``,
+        `After all skill writes/edits are finished — or after determining that nothing qualifies this round — your **very last action** must be a single tool call that outputs \`/compaction\` (e.g. \`echo /compaction\` or \`Write-Output '/compaction'\`).`,
+        `Do NOT emit \`/compaction\` before all disk writes are complete.`,
+      ].join('\n')]
+      : []),
+  ]
+
+  return sections.join('\n\n')
 }
 
 /** 三条命令的唯一差异：本轮允许写哪个作用域。 */

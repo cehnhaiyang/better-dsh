@@ -3,7 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // tools.js —— better-dsh 自定义工具集的唯一实现（由各预设按需声明使用）
 //
-// 本文件是 js / delete / browser 三个工具的
+// 本文件是 js / delete / browser / subAgent 四个工具的
 // 唯一实现，放在仓库根。**哪个预设能用哪几个工具，由那个预设自己在
 // agent.cordis.yml 里声明**：
 //
@@ -29,7 +29,7 @@
 //     - 挂成 profile 顶层条目的行 → 进入 dsh-tools 的**全局层**，而
 //       ToolRuntime.view(scope) 以全局层为起点组装可见集，于是**每个**预设的会话
 //       都会继承它。
-//   后者会把 js / delete / browser 这类执行能力强加给所有预设，包括设计上完全
+//   后者会把 js / delete / browser / subAgent 这类执行能力强加给所有预设，包括设计上完全
 //   不给命令行的文学类预设；而且那样一来「预设声明自己用什么工具」这句话本身就失去
 //   了意义。因此本文件只提供实现，注册范围一律由预设声明决定。
 //
@@ -60,7 +60,7 @@
 //       落在会话工作区之内（绝对路径与 `..` 穿越一律拒绝，见 resolveInside）；js 的
 //       check / test / build 只有一个动作名。
 //
-// 结构：共用基础设施 → 三个工具（各自一个 define 函数，内部符号互不污染）→ 按声明注册。
+// 结构：共用基础设施 → 四个工具（各自一个 define 函数，内部符号互不污染）→ 按声明注册。
 // ─────────────────────────────────────────────────────────────────────────────
 
 const fs = require('node:fs')
@@ -1166,6 +1166,151 @@ function defineBrowser(tools) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// subAgent —— 固定类型子代理
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 固定子代理类型表。
+ *
+ * 父模型只能选择 type 并给出 goal；提供商、模型、思考强度、提示词与工具集
+ * 都由这里以及对应的 agent preset 固定，调用方无法覆盖。concurrencySafe 决定
+ * 同一批工具调用中的调度方式：只读审查可以并行，会写工作区的修改必须串行。
+ */
+const SUBAGENT_TYPES = {
+    code_review: {
+        label: '代码审查',
+        description: '只读代码审查：检查正确性、缺陷、风险与实现偏差，输出带证据的审查报告。',
+        agentPreset: 'subagent-code-review',
+        provider: 'jarvisai',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
+        concurrencySafe: true,
+    },
+    code_revise: {
+        label: '代码修改',
+        description: '代码修改：在目标范围内编辑文件，运行项目检查/测试，并汇报改动与验证结果。',
+        agentPreset: 'subagent-code-revise',
+        provider: 'agent2api',
+        model: 'deepseek-v4.1-flash',
+        reasoningEffort: 'high',
+        concurrencySafe: false,
+    },
+}
+
+/**
+ * 把子代理最终输出的 text 内容块合成纯文本。
+ * @param {unknown} output - SubagentResult.output，回放时可能是非数组。
+ * @returns {string} 去掉首尾空白后的文本。
+ */
+function renderSubagentOutput(output) {
+    if (!Array.isArray(output)) return ''
+    return output
+        .filter((block) => block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text)
+        .join('\n')
+        .trim()
+}
+
+/**
+ * 注册 subAgent：启动固定类型子代理并等它完成后返回最终报告。
+ *
+ * 复用 DSH 的 subagent 服务与子代理会话；delivery='caller' 使结果直接作为
+ * 本次工具调用的返回值，而不是给父代理追加后台完成通知。这样父代理在该
+ * 工具调用期间无法进入下一步，恢复时拿到的是完整子代理结果。
+ * @param {object} tools - dsh-tools 注册表。
+ * @param {object} ctx - 插件上下文，用于读取 host 级 subagents 服务。
+ */
+function defineSubAgent(tools, ctx) {
+    tools.register({
+        name: 'subAgent',
+        description:
+            'Run one fixed specialized subagent and wait for its final report. Use `code_review` for a'
+            + ' read-only review of code, bugs, and risks; use `code_revise` to edit code and run project checks.'
+            + ' The subagent has a fixed provider, model, prompt, and tool set, and does not see this conversation;'
+            + ' pass a complete, self-contained goal. The tool returns after the child finishes.'
+            + ' Read-only code_review calls may run in parallel; code_revise calls are serialized.',
+        parameters: {
+            type: 'object',
+            properties: {
+                type: {
+                    type: 'string',
+                    enum: Object.keys(SUBAGENT_TYPES),
+                    description: Object.entries(SUBAGENT_TYPES)
+                        .map(([name, entry]) => `${name}: ${entry.description}`)
+                        .join(' ')
+                },
+                goal: {
+                    type: 'string',
+                    minLength: 1,
+                    description: 'Complete, self-contained goal for the subagent: objective, scope/files, context,'
+                        + ' constraints, acceptance criteria, and expected output. The child does not see this conversation.'
+                }
+            },
+            required: ['type', 'goal'],
+            additionalProperties: false
+        },
+        output: textOutput(),
+        isConcurrencySafe: (args) => args !== null
+            && typeof args === 'object'
+            && typeof args.type === 'string'
+            && SUBAGENT_TYPES[args.type]?.concurrencySafe === true,
+        async execute(args, exec) {
+            const typeName = args.type
+            const type = typeof typeName === 'string' && Object.hasOwn(SUBAGENT_TYPES, typeName)
+                ? SUBAGENT_TYPES[typeName]
+                : undefined
+            if (type === undefined) {
+                throw new Error(`subAgent 的 type 只能是 ${Object.keys(SUBAGENT_TYPES).join(' / ')}，收到 ${JSON.stringify(typeName)}`)
+            }
+            if (typeof args.goal !== 'string' || args.goal.trim().length === 0) {
+                throw new Error('subAgent 需要非空的 goal：请提供完整、自包含的目标')
+            }
+            const agent = exec.agent
+            if (agent === undefined) throw new Error('subAgent 需要 agent 会话')
+            const subagents = ctx.get('subagents')
+            if (subagents === undefined) throw new Error('subAgent 需要 DSH 子代理服务（subagents）')
+            throwIfAborted(exec.signal)
+
+            const activation = await subagents.startActivation({
+                provider: 'spawn',
+                label: type.label,
+                prompt: [{ type: 'text', text: args.goal }],
+                parent: agent,
+                agentPreset: type.agentPreset,
+                agentOptions: {
+                    provider: type.provider,
+                    model: type.model,
+                    reasoningEffort: type.reasoningEffort,
+                },
+                signal: exec.signal,
+                delivery: 'caller',
+            })
+            // 调用方中止后必须释放已发布的 activation；信号只负责发布前的取消。
+            const cancel = () => {
+                activation.dispose().catch(() => {})
+            }
+            exec.signal.addEventListener('abort', cancel, { once: true })
+            if (exec.signal.aborted) cancel()
+            try {
+                const result = await activation.result
+                throwIfAborted(exec.signal)
+                const output = renderSubagentOutput(result.output)
+                if (result.stopReason !== 'completed') {
+                    const diagnostic = typeof result.diagnostic === 'string' && result.diagnostic.length > 0
+                        ? `：${result.diagnostic}`
+                        : ''
+                    const partial = output.length > 0 ? `\n\n子代理最后输出：\n${output}` : ''
+                    throw new Error(`subAgent ${typeName} 未完成（${result.stopReason}）${diagnostic}${partial}`)
+                }
+                return { output: output.length > 0 ? output : '(subagent 已完成，但没有返回文本结果)' }
+            } finally {
+                exec.signal.removeEventListener('abort', cancel)
+            }
+        }
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 注册
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1178,7 +1323,8 @@ function defineBrowser(tools) {
 const DEFINITIONS = {
     js: defineJs,
     delete: defineDelete,
-    browser: defineBrowser
+    browser: defineBrowser,
+    subAgent: defineSubAgent
 }
 
 /** 本文件提供的全部工具名，按声明顺序（也是注册顺序）。 */
@@ -1187,8 +1333,8 @@ const TOOL_NAMES = Object.keys(DEFINITIONS)
 module.exports = {
     // 与 profile patch / 预设声明里的条目 id 同名（与其余自建插件的条目 id 同一约定），日志里好对号。
     name: 'custom-tools',
-    // 只依赖 tools 注册表：所有工具都自带子进程或直接用 fs，不需要 shell 接缝（见文件头）。
-    inject: ['tools'],
+    // subAgent 依赖 host 子代理服务；其余工具只依赖 tools 注册表（不需要 shell 接缝）。
+    inject: ['tools', 'subagents'],
     // 非 Cordis 字段：只给 ~/.dsh/.js 做契约核对用，加载器不读它。
     TOOL_NAMES,
 
@@ -1219,7 +1365,7 @@ module.exports = {
         }
         for (const name of wanted) {
             const define = DEFINITIONS[name]
-            if (define !== undefined) define(tools)
+            if (define !== undefined) define(tools, ctx)
         }
     }
 }

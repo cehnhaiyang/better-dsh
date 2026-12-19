@@ -48,7 +48,7 @@
 //        因此落盘的 assistant/message、实时帧与后续历史都是去掉之后的文本。必须
 //        在流上做：assistant/message 的 surface 替换被日志格式禁止，消息一旦落盘
 //        就改不了，理由见第 4.10 节。
-//      - `~/.dsh/tools.js`：自定义工具集的唯一实现（js / delete / browser）。工具
+//      - `~/.dsh/tools.js`：自定义工具集的唯一实现（js / delete / browser / subAgent）。工具
 //        **不是**全局挂载的：预设用占位名 `better-dsh:tools` + `config: { tools: [...] }`
 //        声明自己要用哪几个，脚本在生成预设声明时把占位名改写成本机的 file:// 绝对
 //        路径。预设因此各自掌握自己的工具集，实现只有一份。契约（能否加载、每个工具
@@ -113,7 +113,7 @@ const DSH_ROOT = process.env.DSH_HOME || path.join(HOME, '.dsh')
 // 本脚本面向 Web profile（WEB_PROFILE_DIR 与它必须一致，故集中成一个常量）。
 const PROFILE_NAME = 'web'
 const PLUGINS_DIR = path.join(DSH_ROOT, 'plugins')
-// 自定义工具集：js / delete / browser 三个工具的
+// 自定义工具集：js / delete / browser / subAgent 四个工具的
 // 唯一实现，放在仓库根、由人手写维护（脚本只挂载与校验，不生成也不覆盖）。
 const TOOLS_FILE = path.join(DSH_ROOT, 'tools.js')
 const WEB_PROFILE_DIR = path.join(DSH_ROOT, 'profiles', PROFILE_NAME)
