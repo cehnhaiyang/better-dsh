@@ -12,7 +12,6 @@ new
 # plugins/prompt-forge/ 这棵源码树也一起忽略掉（插件会从仓库里消失）。
 /prompt-forge
 cache
-tools
 llm-deepseek
 # 临时脚本 / 日志，用完即删。
 tmp

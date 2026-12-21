@@ -12,10 +12,6 @@
 //       config:
 //         tools: [js, delete, browser]
 //
-// git 的提交 / 推送不在这里：它是**由用户手动触发的斜杠命令**（`/git c|p|c&p`），
-// 实现见 plugins/git-command.js 的生成模板（~/.dsh/.js 里的 GIT_COMMAND_CODE）。
-// 用户仓库的写操作发起时机属于用户，交到模型手里就等于模型可以自行提交与推送。
-//
 // 其中 `better-dsh:tools` 是一个占位标记，由 `~/.dsh/.js` 在生成预设声明时改写成本
 // 文件的 file:// 绝对路径（DSH_ROOT 可被 DSH_HOME 覆盖，因此不能把绝对路径写死在
 // 预设里）。config.tools 列出该预设要用的工具名，本文件的 apply() 只注册这些。
@@ -50,7 +46,7 @@
 //       ACCESS_DENIED，命令根本没跑）；
 //     - js 的 check / test 只给出一个动作名，schema 里也没有 sandbox_permissions 与
 //       justification，模型无法提权重试，只能卡死。
-//   一个只读检查、一次测试、一次提交，不该以写权限为前提。browser 更是如此：Chrome
+//   一个只读检查、一次测试、一次构建，不该以写权限为前提。browser 更是如此：Chrome
 //   要在沙箱之外创建 mojo 管道（沙箱内实测 platform_channel Check failed）。
 //
 //   因此统一用 child_process 直接执行，安全性由「不可注入」保证，而不是由沙箱保证：
@@ -140,7 +136,7 @@ function streamText(text, truncated, unit = '字节') {
 
 /**
  * 起一个子进程，把输出收成
- * { stdout, stderr, exitCode, timedOut, spawnError, truncated }。
+ * { stdout, stderr, exitCode, timedOut, spawnError, stdoutTruncated, stderrTruncated }。
  *
  * 不走 ctx.shell（原因见文件头注释）。stdio 走管道，子进程一退出就能拿到结果——
  * 前提是它不留下继承了同一组管道的常驻子进程；browser 的守护进程正是那种情形，
@@ -160,27 +156,31 @@ function runPiped(file, args, { cwd, timeoutMs, signal }) {
                 stdio: ['ignore', 'pipe', 'pipe'],
             })
         } catch (error) {
-            resolve({ stdout: '', stderr: '', exitCode: null, timedOut: false, spawnError: error.message, truncated: false })
+            resolve({ stdout: '', stderr: '', exitCode: null, timedOut: false, spawnError: error.message, stdoutTruncated: false, stderrTruncated: false })
             return
         }
 
-        let stdout = ''
-        let stderr = ''
-        let truncated = false
+        const stdoutState = { chunks: [], bytes: 0, truncated: false }
+        const stderrState = { chunks: [], bytes: 0, truncated: false }
         let settled = false
         let timedOut = false
 
-        const append = (current, chunk) => {
-            if (current.length >= MAX_OUTPUT_BYTES) {
-                truncated = true
-                return current
+        // 按 UTF-8 字节数独立计数与截断，避免中文输出按字符计数虚报「字节」上限或双流互相误标。
+        const append = (state, chunk) => {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
+            if (state.bytes >= MAX_OUTPUT_BYTES) {
+                state.truncated = true
+                return
             }
-            const next = current + chunk
-            if (next.length > MAX_OUTPUT_BYTES) {
-                truncated = true
-                return next.slice(0, MAX_OUTPUT_BYTES)
+            const remaining = MAX_OUTPUT_BYTES - state.bytes
+            if (buf.length > remaining) {
+                state.chunks.push(buf.subarray(0, remaining))
+                state.bytes = MAX_OUTPUT_BYTES
+                state.truncated = true
+                return
             }
-            return next
+            state.chunks.push(buf)
+            state.bytes += buf.length
         }
 
         const timer = setTimeout(() => {
@@ -192,15 +192,23 @@ function runPiped(file, args, { cwd, timeoutMs, signal }) {
         const onAbort = () => child.kill()
         signal.addEventListener('abort', onAbort, { once: true })
 
-        child.stdout.on('data', (chunk) => { stdout = append(stdout, chunk.toString('utf8')) })
-        child.stderr.on('data', (chunk) => { stderr = append(stderr, chunk.toString('utf8')) })
+        child.stdout.on('data', (chunk) => append(stdoutState, chunk))
+        child.stderr.on('data', (chunk) => append(stderrState, chunk))
 
         const finish = (exitCode, spawnError) => {
             if (settled) return
             settled = true
             clearTimeout(timer)
             signal.removeEventListener('abort', onAbort)
-            resolve({ stdout, stderr, exitCode, timedOut, spawnError, truncated })
+            resolve({
+                stdout: Buffer.concat(stdoutState.chunks).toString('utf8'),
+                stderr: Buffer.concat(stderrState.chunks).toString('utf8'),
+                exitCode,
+                timedOut,
+                spawnError,
+                stdoutTruncated: stdoutState.truncated,
+                stderrTruncated: stderrState.truncated,
+            })
         }
 
         child.on('error', (error) => finish(null, error.message))
@@ -238,8 +246,8 @@ function runShellCommand(file, args, options) {
 function renderCommandResult(result, { timeoutMs, spawnFail }) {
     // 起不来子进程（编译器/目录缺失等）本身就是结果，原样报出，不当异常抛。
     if (result.spawnError !== null) return `${spawnFail}：${result.spawnError}`
-    const out = streamText(result.stdout, result.truncated)
-    const err = result.stderr.length === 0 ? '' : streamText(result.stderr, result.truncated)
+    const out = streamText(result.stdout, result.stdoutTruncated)
+    const err = result.stderr.length === 0 ? '' : streamText(result.stderr, result.stderrTruncated)
     let body = out
     if (err.length > 0) {
         if (body.length > 0 && !body.endsWith('\n')) body += '\n'
@@ -276,17 +284,43 @@ function splitPaths(raw) {
  * 一律拒绝。
  * @param {string} root - 会话工作区根目录。
  * @param {string} item - 模型给出的一项路径。
- * @param {object} [options] - allowRoot：是否允许解析到工作区根目录本身。
- *   js 的 node 动作与 delete 不允许：删掉或跑遍整个项目几乎不会是本意。browser 放宽
- *   ——它的截图路径只是 CLI 的落盘位置，`path: "."` 由 CLI 自己报错即可。
+ * @param {object} [options] - allowRoot：是否允许解析到工作区根目录本身；
+ *   followLeaf：校验真实路径时是否跟随末尾路径项本身（执行脚本/写截图为 true，
+ *   delete 为 false——仅校验父目录链，以允许安全删除工作区内的符号链接本身而不穿透父目录链接）。
  * @returns {{ok: true, absolute: string} | {ok: false, reason: string}}
  */
-function resolveInside(root, item, { allowRoot = false } = {}) {
+function resolveInside(root, item, { allowRoot = false, followLeaf = true } = {}) {
     const absolute = path.resolve(root, item)
     const relative = path.relative(root, absolute)
     if (!allowRoot && relative.length === 0) return { ok: false, reason: `${item}：不能是项目根目录本身` }
     if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
         return { ok: false, reason: `${item}：超出项目根目录` }
+    }
+
+    // 词法边界之外再校验 realpath：防止通过 symlink / junction 穿透到工作区外。
+    let rootReal
+    try {
+        rootReal = fs.realpathSync(root)
+    } catch {
+        rootReal = path.resolve(root)
+    }
+    let probe = followLeaf ? absolute : path.dirname(absolute)
+    while (true) {
+        try {
+            const probeReal = fs.realpathSync(probe)
+            const relReal = path.relative(rootReal, probeReal)
+            if (relReal === '..' || relReal.startsWith(`..${path.sep}`) || path.isAbsolute(relReal)) {
+                return { ok: false, reason: `${item}：真实路径超出项目根目录（疑似符号链接或目录联接）` }
+            }
+            break
+        } catch (error) {
+            if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') {
+                return { ok: false, reason: `${item}：无法校验真实路径（${error.message}）` }
+            }
+            const parent = path.dirname(probe)
+            if (parent === probe) break
+            probe = parent
+        }
     }
     return { ok: true, absolute }
 }
@@ -395,7 +429,7 @@ function defineJs(tools) {
         if (!isDirectory(cwd)) {
             return Promise.resolve({
                 stdout: '', stderr: '', exitCode: null, timedOut: false,
-                spawnError: `目录不存在：${cwd}`, truncated: false,
+                spawnError: `目录不存在：${cwd}`, stdoutTruncated: false, stderrTruncated: false,
             })
         }
         return runShellCommand('npm', npmArgs, { cwd, timeoutMs: TASK_TIMEOUT_MS, signal })
@@ -504,7 +538,7 @@ function defineJs(tools) {
      * @returns {Promise<object>} 见上。
      */
     async function runScript(root, script, signal) {
-        const idle = { script, stdout: '', stderr: '', exitCode: null, timedOut: false, spawnError: null, truncated: false, aborted: false }
+        const idle = { script, stdout: '', stderr: '', exitCode: null, timedOut: false, spawnError: null, stdoutTruncated: false, stderrTruncated: false, aborted: false }
         // 信号若已中止，监听器不会再触发（abort 只派发一次），必须在这里挡住，
         // 否则取消之后仍会把后面的脚本一个个跑完。
         if (signal.aborted) return { ...idle, aborted: true }
@@ -564,9 +598,9 @@ function defineJs(tools) {
             lines.push(`无法执行：${run.spawnError}`)
             return lines.join('\n')
         }
-        const out = streamText(run.stdout, run.truncated, '字符')
+        const out = streamText(run.stdout, run.stdoutTruncated, '字节')
         if (out.length > 0) lines.push(out)
-        if (run.stderr.length > 0) lines.push(`[stderr]\n${streamText(run.stderr, run.truncated, '字符')}`)
+        if (run.stderr.length > 0) lines.push(`[stderr]\n${streamText(run.stderr, run.stderrTruncated, '字节')}`)
         // 无输出的脚本也可能是正常的（比如只做副作用），如实说一句，避免看起来像没跑。
         if (lines.length === 1) lines.push('(no output)')
         if (run.timedOut) lines.push(`[timed out after ${SCRIPT_TIMEOUT_MS}ms]`)
@@ -598,7 +632,7 @@ function defineJs(tools) {
      * paths 可以是 .js 文件，也可以是目录；目录递归取其下所有 .js 文件（跳过
      * node_modules 与以 . 开头的目录，否则 `node .` 会把整棵依赖树跑一遍）。递归不进入
      * 链接：readdir 的 Dirent 对符号链接与 junction 都不报 isDirectory，因此它们既不被
-     * 跟随也不会成环；但【点名】一个链接仍然有效（statSync 会跟随）。
+     * 跟随也不会成环；点名指向工作区外的链接会被 resolveInside 的 realpath 校验拒绝。
      * @param {string} root - 会话工作区根目录。
      * @param {object} args - 已通过 schema 校验的参数。
      * @param {AbortSignal} signal - 工具调用的取消信号。
@@ -707,7 +741,7 @@ function defineDelete(tools) {
      * @returns {{ok: true, display: string, tree: boolean} | {ok: false, reason: string}}
      */
     function removeOne(root, item) {
-        const resolved = resolveInside(root, item)
+        const resolved = resolveInside(root, item, { followLeaf: false })
         if (!resolved.ok) return { ok: false, reason: resolved.reason }
 
         let stat
@@ -1022,7 +1056,8 @@ function defineBrowser(tools) {
             const cleanup = () => {
                 try { fs.closeSync(outFd) } catch { /* 已关闭 */ }
                 try { fs.closeSync(errFd) } catch { /* 已关闭 */ }
-                fs.rmSync(dir, { recursive: true, force: true })
+                // Windows 上超时强杀后子进程可能尚未释放日志句柄，避免 rmSync 抛 EBUSY/EPERM 打崩回调。
+                try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略临时目录清理失败 */ }
             }
             const settle = (value) => {
                 if (settled) return
@@ -1182,8 +1217,8 @@ const SUBAGENT_TYPES = {
         description: '只读代码审查：检查正确性、缺陷、风险与实现偏差，输出带证据的审查报告。',
         agentPreset: 'subagent-code-review',
         provider: 'jarvisai',
-        model: 'gpt-6.3-astra',
-        reasoningEffort: 'high',
+        model: 'gpt-6-astra',
+        reasoningEffort: 'max',
         concurrencySafe: true,
     },
     code_revise: {
@@ -1287,7 +1322,7 @@ function defineSubAgent(tools, ctx) {
             })
             // 调用方中止后必须释放已发布的 activation；信号只负责发布前的取消。
             const cancel = () => {
-                activation.dispose().catch(() => {})
+                activation.dispose().catch(() => { })
             }
             exec.signal.addEventListener('abort', cancel, { once: true })
             if (exec.signal.aborted) cancel()
