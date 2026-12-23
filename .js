@@ -52,7 +52,7 @@
 //        只有四行 include，压缩之后接手的一轮会丢掉约束、证据出处与失败尝试。压缩指令
 //        是包内常量且没有配置项，唯一出口是 `ctx.llm.stream({ purpose: 'compaction' })`，
 //        因此同样在服务层套壳、只改写压缩请求，理由见第 4.11 节。
-//      - `~/.dsh/tools.js`：自定义工具集的唯一实现（js / delete / browser / subAgent）。工具
+//      - `~/.dsh/tools.js`：自定义工具集的唯一实现（js / delete / browser）。工具
 //        **不是**全局挂载的：预设用占位名 `better-dsh:tools` + `config: { tools: [...] }`
 //        声明自己要用哪几个，脚本在生成预设声明时把占位名改写成本机的 file:// 绝对
 //        路径。预设因此各自掌握自己的工具集，实现只有一份。契约（能否加载、每个工具
@@ -117,7 +117,7 @@ const DSH_ROOT = process.env.DSH_HOME || path.join(HOME, '.dsh')
 // 本脚本面向 Web profile（WEB_PROFILE_DIR 与它必须一致，故集中成一个常量）。
 const PROFILE_NAME = 'web'
 const PLUGINS_DIR = path.join(DSH_ROOT, 'plugins')
-// 自定义工具集：js / delete / browser / subAgent 四个工具的
+// 自定义工具集：js / delete / browser 三个工具的
 // 唯一实现，放在仓库根、由人手写维护（脚本只挂载与校验，不生成也不覆盖）。
 const TOOLS_FILE = path.join(DSH_ROOT, 'tools.js')
 const WEB_PROFILE_DIR = path.join(DSH_ROOT, 'profiles', PROFILE_NAME)
