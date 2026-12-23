@@ -44,9 +44,9 @@
 //   「必须拿到写权限」的前置条件：
 //     - 授权失败时工具直接不可用（实测 D:\the-play：SetNamedSecurityInfoW Win32 5
 //       ACCESS_DENIED，命令根本没跑）；
-//     - js 的 check / test 只给出一个动作名，schema 里也没有 sandbox_permissions 与
+//     - js 的 check 只给出一个动作名，schema 里也没有 sandbox_permissions 与
 //       justification，模型无法提权重试，只能卡死。
-//   一个只读检查、一次测试、一次构建，不该以写权限为前提。browser 更是如此：Chrome
+//   一个只读检查、一次构建，不该以写权限为前提。browser 更是如此：Chrome
 //   要在沙箱之外创建 mojo 管道（沙箱内实测 platform_channel Check failed）。
 //
 //   因此统一用 child_process 直接执行，安全性由「不可注入」保证，而不是由沙箱保证：
@@ -54,7 +54,7 @@
 //     - cwd 固定为会话工作区根（或其中写死的子目录），不取自模型输入；
 //     - 带自由参数的 js（node 的 paths）/ delete / browser 各有一道边界：路径必须
 //       落在会话工作区之内（绝对路径与 `..` 穿越一律拒绝，见 resolveInside）；js 的
-//       check / test / build 只有一个动作名。
+//       check / build 只有一个动作名。
 //
 // 结构：共用基础设施 → 四个工具（各自一个 define 函数，内部符号互不污染）→ 按声明注册。
 // ─────────────────────────────────────────────────────────────────────────────
@@ -335,23 +335,22 @@ function pathsTitle(args) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// js —— 不给予命令行前提下的「检查 / 跑脚本 / 跑测试 / 构建」按钮
+// js —— 不给予命令行前提下的「检查 / 跑脚本 / 构建」按钮
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * 在会话工作区里执行 JavaScript 相关的四类任务，按 `action` 分派：
+ * 在会话工作区里执行 JavaScript 相关的三类任务，按 `action` 分派：
  *
  *   check —— 工作区根目录跑 `tsc --noEmit --pretty false`
  *   node  —— 按 paths 逐个执行项目内的 .js 脚本
- *   test  —— 工作区 test 子目录跑 `npm run test`
  *   build —— 工作区根目录跑 `npm run build`
  *
- * 四个动作都不接受额外参数：跑什么由该目录 package.json 的脚本决定，能构建出什么
+ * 三个动作都不接受额外参数：跑什么由该目录 package.json 的脚本决定，能构建出什么
  * 也由那份脚本里的显式配置决定（例如 `vite build --config <路径>`）。工具这一侧
  * 只回答「在哪跑」，不回答「构建谁」。
  *
- * 为什么四件事共用一个工具而不是四个：它们共用同一套东西——会话工作区解析、子进程
- * 捕获与截断、渲染口径，以及 Windows 上 .cmd 垫片必须借 cmd.exe 的那道处理。分成四个
+ * 为什么三件事共用一个工具而不是三个：它们共用同一套东西——会话工作区解析、子进程
+ * 捕获与截断、渲染口径，以及 Windows 上 .cmd 垫片必须借 cmd.exe 的那道处理。分成三个
  * 工具时这些要么各存一份，要么互相 import；合起来之后命令与参数仍然是本文件的常量，
  * 模型能给的只有「做哪件事」与「对哪个路径」，可注入面没有变大。
  * @param {object} tools - dsh-tools 注册表。
@@ -359,7 +358,7 @@ function pathsTitle(args) {
 function defineJs(tools) {
     /** 类型检查的超时预算。 */
     const CHECK_TIMEOUT_MS = 300000
-    /** 跑测试 / 构建的超时预算：它们比类型检查慢得多。 */
+    /** 构建的超时预算：它比类型检查慢得多。 */
     const TASK_TIMEOUT_MS = 600000
     /** 单个脚本的超时预算：脚本可能是构建、生成或迁移，给足 5 分钟。 */
     const SCRIPT_TIMEOUT_MS = 300000
@@ -368,10 +367,7 @@ function defineJs(tools) {
     const TSC_ARGS = ['--noEmit', '--pretty', 'false']
     /** 向上查找 node_modules/typescript 的最大层数，覆盖 monorepo 依赖提升。 */
     const SEARCH_DEPTH = 8
-    /** 测试命令所在的子目录（相对会话工作区根）。 */
-    const TEST_DIR_NAME = 'test'
-    /** 写死的 npm 参数：跑该目录 package.json 的 test / build 脚本。 */
-    const NPM_TEST_ARGS = ['run', 'test']
+    /** 写死的 npm 参数：跑根 package.json 的 build 脚本。 */
     const NPM_BUILD_ARGS = ['run', 'build']
 
     /** 判断路径是否为存在的普通文件（失败一律视为不存在）。 */
@@ -450,17 +446,6 @@ function defineJs(tools) {
             ? await runPiped(process.execPath, [compiler.file, ...TSC_ARGS], options)
             : await runShellCommand(compiler.kind === 'bin' ? compiler.file : 'tsc', TSC_ARGS, options)
         return renderCommandResult(result, { timeoutMs: CHECK_TIMEOUT_MS, spawnFail: '无法启动 TypeScript 编译器' })
-    }
-
-    /**
-     * test：在工作区的 test 子目录跑 `npm run test`。
-     * @param {string} root - 会话工作区根目录。
-     * @param {AbortSignal} signal - 工具调用的取消信号。
-     * @returns {Promise<string>} 模型可见的文本。
-     */
-    async function actionTest(root, signal) {
-        const result = await runNpm(path.join(root, TEST_DIR_NAME), NPM_TEST_ARGS, signal)
-        return renderCommandResult(result, { timeoutMs: TASK_TIMEOUT_MS, spawnFail: '无法执行 npm run test' })
     }
 
     /**
@@ -647,11 +632,10 @@ function defineJs(tools) {
         return renderScriptResults(root, runs, failure)
     }
 
-    /** 四个动作的实现；键就是 schema 里 enum 的取值，也用于执行前的白名单校验。 */
+    /** 三个动作的实现；键就是 schema 里 enum 的取值，也用于执行前的白名单校验。 */
     const ACTIONS = {
         check: (root, _args, signal) => actionCheck(root, signal),
         node: (root, args, signal) => actionNode(root, args, signal),
-        test: (root, _args, signal) => actionTest(root, signal),
         build: (root, _args, signal) => actionBuild(root, signal)
     }
 
@@ -661,7 +645,6 @@ function defineJs(tools) {
             'Run one JavaScript task in the project, chosen by `action`; no flags or extra arguments reach the command.'
             + ' check = `tsc --noEmit --pretty false` at the project root;'
             + ' node = run the .js scripts under `paths`, in order, stopping at the first failure;'
-            + ' test = `npm run test` in the `test/` subdirectory;'
             + ' build = `npm run build` at the project root.'
             + ' What runs is defined by package.json: a build target belongs in that script, never in this call.',
         parameters: {
@@ -669,7 +652,7 @@ function defineJs(tools) {
             properties: {
                 action: {
                     type: 'string',
-                    enum: ['check', 'node', 'test', 'build'],
+                    enum: ['check', 'node', 'build'],
                     description: 'Which task to run. Only `node` reads `paths`.'
                 },
                 paths: {
@@ -703,10 +686,9 @@ function defineJs(tools) {
         presentCall: (args) => {
             const action = args !== null && typeof args === 'object' ? args.action : undefined
             if (action === 'check') return { card: 'terminal', title: `tsc ${TSC_ARGS.join(' ')}`, description: '运行 TypeScript 类型检查' }
-            if (action === 'test') return { card: 'terminal', title: 'npm run test', description: '在 test 目录下运行测试' }
             if (action === 'build') return { card: 'terminal', title: 'npm run build', description: '构建项目' }
             if (action === 'node') return { card: 'terminal', title: `node ${pathsTitle(args)}`, description: '依次运行项目内的 JavaScript 脚本' }
-            return { card: 'terminal', title: 'js …', description: '检查、跑脚本、跑测试或构建项目' }
+            return { card: 'terminal', title: 'js …', description: '检查、跑脚本或构建项目' }
         },
         presentResult: terminalResult
     })
@@ -1223,11 +1205,11 @@ const SUBAGENT_TYPES = {
     },
     code_revise: {
         label: '代码修改',
-        description: '代码修改：在目标范围内编辑文件，运行项目检查/测试，并汇报改动与验证结果。',
+        description: '代码修改：在目标范围内编辑文件，运行项目检查/构建，并汇报改动与验证结果。',
         agentPreset: 'subagent-code-revise',
         provider: 'agent2api',
         model: 'deepseek-v4.1-flash',
-        reasoningEffort: 'high',
+        reasoningEffort: 'max',
         concurrencySafe: false,
     },
 }

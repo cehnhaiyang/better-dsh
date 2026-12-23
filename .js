@@ -48,6 +48,10 @@
 //        因此落盘的 assistant/message、实时帧与后续历史都是去掉之后的文本。必须
 //        在流上做：assistant/message 的 surface 替换被日志格式禁止，消息一旦落盘
 //        就改不了，理由见第 4.10 节。
+//      - `compaction-prompt.js`：替换压缩（compaction）时下发给摘要模型的指令。宿主那份
+//        只有四行 include，压缩之后接手的一轮会丢掉约束、证据出处与失败尝试。压缩指令
+//        是包内常量且没有配置项，唯一出口是 `ctx.llm.stream({ purpose: 'compaction' })`，
+//        因此同样在服务层套壳、只改写压缩请求，理由见第 4.11 节。
 //      - `~/.dsh/tools.js`：自定义工具集的唯一实现（js / delete / browser / subAgent）。工具
 //        **不是**全局挂载的：预设用占位名 `better-dsh:tools` + `config: { tools: [...] }`
 //        声明自己要用哪几个，脚本在生成预设声明时把占位名改写成本机的 file:// 绝对
@@ -1237,6 +1241,7 @@ const gitCommandPath = path.join(PLUGINS_DIR, 'git-command.js')
 const injectCommandPath = path.join(PLUGINS_DIR, 'inject-command.js')
 const sessionExportSurfacePath = path.join(PLUGINS_DIR, 'session-export-surface.js')
 const stripRefusalTailPath = path.join(PLUGINS_DIR, 'strip-refusal-tail.js')
+const compactionPromptPath = path.join(PLUGINS_DIR, 'compaction-prompt.js')
 
 /**
  * 校验单体宿主插件的存在与导出契约。
@@ -1249,7 +1254,7 @@ const stripRefusalTailPath = path.join(PLUGINS_DIR, 'strip-refusal-tail.js')
  */
 function verifyHostPlugins() {
   const problems = []
-  for (const file of [creativeWorkflowPath, reflectCommandPath, hotreloadMeterPath, exploreCommandPath, gitCommandPath, injectCommandPath, sessionExportSurfacePath, stripRefusalTailPath]) {
+  for (const file of [creativeWorkflowPath, reflectCommandPath, hotreloadMeterPath, exploreCommandPath, gitCommandPath, injectCommandPath, sessionExportSurfacePath, stripRefusalTailPath, compactionPromptPath]) {
     if (!fs.existsSync(file)) {
       problems.push(`缺少 ${file}`)
       continue
@@ -1959,6 +1964,7 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
   const absRewind = pathToFileURL(REWIND_HOST).href
   const absSessionExportSurface = pathToFileURL(sessionExportSurfacePath).href
   const absStripRefusalTail = pathToFileURL(stripRefusalTailPath).href
+  const absCompactionPrompt = pathToFileURL(compactionPromptPath).href
 
   // 1. host 层不启用 compaction-basic，并摘除该层残留的启用行。
   //    dsh-web-app bundle 明确把该 host 行置为 disabled，压缩后端整体位于
@@ -2107,6 +2113,16 @@ if (fs.existsSync(CORDIS_PATCH_FILE)) {
     patchContent = spliceBeforeManaged(`- insert:\n    - id: strip-refusal-tail\n      name: ${absStripRefusalTail}`)
   } else {
     patchContent = patchContent.replace(/(- id: strip-refusal-tail\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absStripRefusalTail}`)
+  }
+
+  // 4.11 挂载 compaction-prompt（替换压缩摘要指令）。
+  //      压缩后端在 agent preset 的 isolate 组里挂 compaction-basic，但它取的是共享的
+  //      `llm` 服务（strip-refusal-tail 在 host 层套壳即能影响预设内的模型调用，同一接缝），
+  //      因此在 host 顶层套壳即可覆盖压缩请求。幂等判据用条目 id `compaction-prompt`。
+  if (!patchContent.includes('- id: compaction-prompt\n')) {
+    patchContent = spliceBeforeManaged(`- insert:\n    - id: compaction-prompt\n      name: ${absCompactionPrompt}`)
+  } else {
+    patchContent = patchContent.replace(/(- id: compaction-prompt\n      name:\s*)['"]?[^'"\n]*['"]?/, `$1${absCompactionPrompt}`)
   }
 
   // 注意：自定义工具集**不**在这里挂载。tools.js 只提供实现，一个预设能用哪几个

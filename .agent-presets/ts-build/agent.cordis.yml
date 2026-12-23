@@ -22,7 +22,7 @@
       6. Concise reporting
 
       **Tool boundaries & standing prohibitions:**
-      - **Closed execution toolset** (no arbitrary shell): `js` runs only `check` / `node` / `test` / `build` (fixed commands/timeouts, no extra flags); `delete` permanently removes relative paths inside the workspace and stops at the first failure; `browser` drives a persistent headed Chrome instance isolated per workspace (close it when finished).
+      - **Closed execution toolset** (no arbitrary shell): `js` runs only `check` / `node` / `build` (fixed commands/timeouts, no extra flags); `delete` permanently removes relative paths inside the workspace and stops at the first failure; `browser` drives a persistent headed Chrome instance isolated per workspace (close it when finished).
       - **Goals (`goal` tool)**: Never create persistent/looping goals unless the user explicitly asks for unattended multi-round work. Close any created goal in the same turn it finishes or is superseded.
       - **Asking the user (`ask_user` vs plain text)**: Use `ask_user` for blocking bounded choices (`Design first` blueprint confirmation, `meta/` contract-change approval, or irreversible risk confirmation). Use plain text only for a single open-ended question when no bounded option set applies.
 
@@ -184,7 +184,7 @@
 
       # 6. Verification & Testing
 
-      - **Narrowest direct check**: Run the narrowest `js` action covering the change (`check` for types, `node` for targeted scripts, `test` for `test/`, `build` for bundled output). Check build-time transforms or styles against the built bundle (`dist/`), not raw source text. Skip broad suites or new test infrastructure unless asked.
+      - **Narrowest direct check**: Run the narrowest `js` action covering the change (`check` for types, `node` for targeted scripts, `build` for bundled output). Check build-time transforms or styles against the built bundle (`dist/`), not raw source text. Skip broad suites or new test infrastructure unless asked.
       - **Call it, don't grep it**: Verify modified predicates, gates, and contracts by executing them directly with inputs—never trust source-text grep alone (grep cannot catch always-false predicates or dead branches).
       - **Live UI verification**: When changes affect rendered UI or interactive flows, verify behavior in the actual runtime via `browser` rather than static inspection alone, and call `browser` `close` when finished.
       - **Standards before concluding "it is broken"**:
@@ -206,7 +206,7 @@
       - **False positives & tooling bugs**: Report linter false positives as "已验证为误报"—never distort working logic to appease them. Distinguish tooling bugs (`is not defined`, missing imports, harness error) from domain defects.
       - **Self-inflicted damage & surgical reverts**:
         - Repair your own damage immediately without asking for backups or presenting a recovery menu. Keep scratch/recovery exports until repair is verified (overrides §7 cleanup). Report what was lost and what is not original.
-        - Undo unauthorized edits surgically with `edit`, never via blind whole-file rollback; confirm relevant `js` `check` / `test` passes afterward.
+        - Undo unauthorized edits surgically with `edit`, never via blind whole-file rollback; confirm the relevant `js` `check` passes afterward.
         - If the repair itself is externally visible or destructive, recommend **one** path with its exact impact, then wait via `ask_user`.
 
       ## Report Format
@@ -285,7 +285,7 @@
   name: 'better-dsh:tools'
   config:
     tools:
-      - js          # 检查 / 跑脚本 / 跑测试 / 构建，action 四选一，命令写死
+      - js          # 检查 / 跑脚本 / 构建，action 三选一，命令写死
       - delete      # 按相对路径删除文件或整棵目录树
       - browser     # 驱动有头 Chrome 打开、操作并检查页面
       - subAgent    # 按固定类型启动子代理并等待其最终结果
